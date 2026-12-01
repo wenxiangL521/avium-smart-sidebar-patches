@@ -1,0 +1,76 @@
+From 4bd08b98e0e59a4635bf912c95a845948ef69c43 Mon Sep 17 00:00:00 2001
+From: wenxiangL521 <wenxiangL521@gmail.com>
+Date: Sat, 31 Oct 2026 21:49:36 +0800
+Subject: [PATCH 5/5] wm: preserve popup bounds when launch bounds are absent
+
+Popup window modes were accepted as having usable launch bounds even
+when ActivityOptions did not contain any bounds. Moving a recent task
+to the front could then call setBounds(null), discarding the popup
+bounds selected by WindowManager and restoring fullscreen proportions.
+
+Reject absent launch bounds before accepting popup window modes.
+Explicit bounds remain supported for both mini and pinned windows.
+
+Add regression coverage for null options and absent or explicit bounds
+in both popup modes.
+
+Test: m services
+Test: On alioth, launch the clock from recents and the sidebar; both
+      mini-window tasks retain 1080x1920 bounds (9:16).
+Test: WmTests regression case added; instrumentation not run.
+Change-Id: I4bb65a93198fd4539283750792099430706abd2e
+---
+ .../android/server/wm/ActivityTaskSupervisor.java  |  5 +----
+ .../server/wm/ActivityTaskSupervisorTests.java     | 14 ++++++++++++++
+ 2 files changed, 15 insertions(+), 4 deletions(-)
+
+diff --git a/services/core/java/com/android/server/wm/ActivityTaskSupervisor.java b/services/core/java/com/android/server/wm/ActivityTaskSupervisor.java
+index e4c60bded..9c7a81961 100644
+--- a/services/core/java/com/android/server/wm/ActivityTaskSupervisor.java
++++ b/services/core/java/com/android/server/wm/ActivityTaskSupervisor.java
+@@ -1751,16 +1751,13 @@ public class ActivityTaskSupervisor implements RecentTasks.Callbacks {
+     boolean canUseActivityOptionsLaunchBounds(ActivityOptions options) {
+         // We use the launch bounds in the activity options is the device supports freeform
+         // window management or is launching into the root pinned task.
+-        if (options == null) {
++        if (options == null || options.getLaunchBounds() == null) {
+             return false;
+         }
+         final int windowingMode = options.getLaunchWindowingMode();
+         if (WindowConfiguration.isPopUpWindowMode(windowingMode)) {
+             return true;
+         }
+-        if (options.getLaunchBounds() == null) {
+-            return false;
+-        }
+         return (mService.mSupportsPictureInPicture
+                 && windowingMode == WINDOWING_MODE_PINNED)
+                 || mService.mSupportsFreeformWindowManagement;
+diff --git a/services/tests/wmtests/src/com/android/server/wm/ActivityTaskSupervisorTests.java b/services/tests/wmtests/src/com/android/server/wm/ActivityTaskSupervisorTests.java
+index 284a7cb38..d1e43a354 100644
+--- a/services/tests/wmtests/src/com/android/server/wm/ActivityTaskSupervisorTests.java
++++ b/services/tests/wmtests/src/com/android/server/wm/ActivityTaskSupervisorTests.java
+@@ -90,6 +90,20 @@ public class ActivityTaskSupervisorTests extends WindowTestsBase {
+     private static final int DEFAULT_CALLING_PID = -1;
+     private static final int DEFAULT_CALLING_UID = -1;
+ 
++    @Test
++    public void testPopupLaunchBoundsRequireExplicitBounds() {
++        assertFalse(mSupervisor.canUseActivityOptionsLaunchBounds(null));
++        for (int windowingMode : new int[] {
++                WindowConfiguration.WINDOWING_MODE_MINI_WINDOW_EXT,
++                WindowConfiguration.WINDOWING_MODE_PINNED_WINDOW_EXT}) {
++            final ActivityOptions options = ActivityOptions.makeBasic();
++            options.setLaunchWindowingMode(windowingMode);
++            assertFalse(mSupervisor.canUseActivityOptionsLaunchBounds(options));
++            options.setLaunchBounds(new Rect(0, 0, 900, 1600));
++            assertTrue(mSupervisor.canUseActivityOptionsLaunchBounds(options));
++        }
++    }
++
+     /**
+      * Ensures that an activity is removed from the stopping activities list once it is resumed.
+      */
+-- 
+2.56.0
+

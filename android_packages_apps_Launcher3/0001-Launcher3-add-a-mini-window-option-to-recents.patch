@@ -1,0 +1,147 @@
+From 0e2382fced9b4e13d3b893d1bd63be8f5d645629 Mon Sep 17 00:00:00 2001
+From: wenxiangL521 <wenxiangL521@gmail.com>
+Date: Thu, 22 Oct 2026 01:18:43 +0800
+Subject: [PATCH 1/4] Launcher3: add a mini window option to recents
+
+Add a 'Mini window' item to the overview task menu that relaunches the task
+with WINDOWING_MODE_MINI_WINDOW_EXT instead of full screen, matching the
+Avium smart multi-window behaviour.
+
+Change-Id: Ic3d4e5f60718293a4b5c6d7e8f901a2b3c4d5e6f
+---
+ quickstep/res/values-zh-rCN/strings.xml       |  1 +
+ quickstep/res/values-zh-rHK/strings.xml       |  1 +
+ quickstep/res/values-zh-rTW/strings.xml       |  1 +
+ quickstep/res/values/strings.xml              |  1 +
+ .../android/quickstep/TaskOverlayFactory.java |  1 +
+ .../quickstep/TaskShortcutFactory.java        | 55 +++++++++++++++++++
+ 6 files changed, 60 insertions(+)
+
+diff --git a/quickstep/res/values-zh-rCN/strings.xml b/quickstep/res/values-zh-rCN/strings.xml
+index 8139c51b729..73be1444c4a 100644
+--- a/quickstep/res/values-zh-rCN/strings.xml
++++ b/quickstep/res/values-zh-rCN/strings.xml
+@@ -175,4 +175,5 @@
+     <string name="nudge_a11y_title" msgid="2126529303123687912">"智能推送"</string>
+     <string name="nudge_a11y_close" msgid="4513937143817625570">"关闭"</string>
+     <string name="nudge_a11y_image" msgid="117910310515857252">"智能推送图片"</string>
++    <string name="recent_task_option_mini_window">小窗</string>
+ </resources>
+diff --git a/quickstep/res/values-zh-rHK/strings.xml b/quickstep/res/values-zh-rHK/strings.xml
+index c1d500bbfc0..5a75eaae0e0 100644
+--- a/quickstep/res/values-zh-rHK/strings.xml
++++ b/quickstep/res/values-zh-rHK/strings.xml
+@@ -175,4 +175,5 @@
+     <string name="nudge_a11y_title" msgid="2126529303123687912">"提醒"</string>
+     <string name="nudge_a11y_close" msgid="4513937143817625570">"閂"</string>
+     <string name="nudge_a11y_image" msgid="117910310515857252">"提醒圖片"</string>
++    <string name="recent_task_option_mini_window">小視窗</string>
+ </resources>
+diff --git a/quickstep/res/values-zh-rTW/strings.xml b/quickstep/res/values-zh-rTW/strings.xml
+index 919c435f701..344902c3460 100644
+--- a/quickstep/res/values-zh-rTW/strings.xml
++++ b/quickstep/res/values-zh-rTW/strings.xml
+@@ -175,4 +175,5 @@
+     <string name="nudge_a11y_title" msgid="2126529303123687912">"提醒"</string>
+     <string name="nudge_a11y_close" msgid="4513937143817625570">"關閉"</string>
+     <string name="nudge_a11y_image" msgid="117910310515857252">"提醒圖片"</string>
++    <string name="recent_task_option_mini_window">小視窗</string>
+ </resources>
+diff --git a/quickstep/res/values/strings.xml b/quickstep/res/values/strings.xml
+index 9c7304ed19a..57c250d14fa 100644
+--- a/quickstep/res/values/strings.xml
++++ b/quickstep/res/values/strings.xml
+@@ -408,4 +408,5 @@
+     <!-- Accessibility announcement for closing the nudge window. [CHAR_LIMIT=16] -->
+     <string name="nudge_a11y_close">Close</string>
+     <string name="nudge_a11y_image">Nudge image</string>
++    <string name="recent_task_option_mini_window">Mini window</string>
+ </resources>
+diff --git a/quickstep/src/com/android/quickstep/TaskOverlayFactory.java b/quickstep/src/com/android/quickstep/TaskOverlayFactory.java
+index 2cac8a5d5e0..14debadf79f 100644
+--- a/quickstep/src/com/android/quickstep/TaskOverlayFactory.java
++++ b/quickstep/src/com/android/quickstep/TaskOverlayFactory.java
+@@ -128,6 +128,7 @@ public class TaskOverlayFactory {
+             TaskShortcutFactory.UNINSTALL,
+             TaskShortcutFactory.PIN,
+             TaskShortcutFactory.INSTALL,
++            TaskShortcutFactory.MINI_WINDOW,
+             TaskShortcutFactory.FREE_FORM,
+             DesktopSystemShortcut.Companion.createFactory(),
+             ExternalDisplaySystemShortcut.Companion.createFactory(),
+diff --git a/quickstep/src/com/android/quickstep/TaskShortcutFactory.java b/quickstep/src/com/android/quickstep/TaskShortcutFactory.java
+index 48cce3b2c38..39eb3844360 100644
+--- a/quickstep/src/com/android/quickstep/TaskShortcutFactory.java
++++ b/quickstep/src/com/android/quickstep/TaskShortcutFactory.java
+@@ -17,6 +17,7 @@
+ package com.android.quickstep;
+ 
+ import static android.app.WindowConfiguration.WINDOWING_MODE_FREEFORM;
++import static android.app.WindowConfiguration.WINDOWING_MODE_MINI_WINDOW_EXT;
+ import static android.content.Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS;
+ import static android.view.Display.DEFAULT_DISPLAY;
+ 
+@@ -421,6 +422,60 @@ public interface TaskShortcutFactory {
+         }
+     };
+ 
++    TaskShortcutFactory MINI_WINDOW = new TaskShortcutFactory() {
++        @Override
++        public List<SystemShortcut> getShortcuts(RecentsViewContainer container,
++                TaskContainer taskContainer) {
++            final Task task = taskContainer.getTask();
++            if (!task.isDockable) {
++                return null;
++            }
++            return Collections.singletonList(new MiniWindowSystemShortcut(
++                    R.drawable.ic_caption_desktop_button_foreground,
++                    R.string.recent_task_option_mini_window, container, taskContainer));
++        }
++    };
++
++    /**
++     * Opens a recent task in the Avium smart multi-window mini window
++     * ({@code WINDOWING_MODE_MINI_WINDOW_EXT}) instead of full screen.
++     */
++    class MiniWindowSystemShortcut extends SystemShortcut<RecentsViewContainer> {
++        private static final String TAG = "MiniWindowSystemShortcut";
++
++        private final TaskContainer mTaskContainer;
++
++        MiniWindowSystemShortcut(int iconRes, int textRes, RecentsViewContainer container,
++                TaskContainer taskContainer) {
++            super(iconRes, textRes, container, taskContainer.getItemInfo(),
++                    taskContainer.getTaskView());
++            mTaskContainer = taskContainer;
++        }
++
++        @Override
++        public void onClick(View view) {
++            dismissTaskMenuView();
++            final RecentsView rv = mTarget.getOverviewPanel();
++            rv.finishRecentsAnimation(true /* toHome */, false /* shouldPip */, () -> {
++                mTarget.returnToHomescreen();
++                rv.getHandler().post(this::startMiniWindow);
++            });
++        }
++
++        private void startMiniWindow() {
++            final int taskId = mTaskContainer.getTask().key.id;
++            final ActivityOptions options = ActivityOptions.makeBasic();
++            options.setLaunchWindowingMode(WINDOWING_MODE_MINI_WINDOW_EXT);
++            if (!ActivityManagerWrapper.getInstance().startActivityFromRecents(taskId, options)) {
++                Log.w(TAG, "Unable to start task " + taskId + " as mini window");
++                return;
++            }
++            mTarget.getStatsLogManager().logger()
++                    .withItemInfo(mTaskContainer.getItemInfo())
++                    .log(LAUNCHER_SYSTEM_SHORTCUT_FREE_FORM_TAP);
++        }
++    }
++
+     TaskShortcutFactory PIN = new TaskShortcutFactory() {
+         @Override
+         public List<SystemShortcut> getShortcuts(RecentsViewContainer container,
+-- 
+2.56.0
+

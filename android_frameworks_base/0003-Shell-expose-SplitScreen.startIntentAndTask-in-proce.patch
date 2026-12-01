@@ -1,0 +1,80 @@
+From 8e086321ae218e636446f9239f2ca856da21f0aa Mon Sep 17 00:00:00 2001
+From: wenxiangL521 <wenxiangL521@gmail.com>
+Date: Thu, 22 Oct 2026 01:18:37 +0800
+Subject: [PATCH 3/5] Shell: expose SplitScreen.startIntentAndTask in-process
+
+Starting an application into split screen from SystemUI needs an intent based
+entry point: the other half of the split is an already running task, while the
+application itself has no task yet. StageCoordinator already implements
+startIntentAndTask(), but it was only reachable through the internal
+ISplitScreen binder, which is not available to SystemUI code.
+
+Add the method to the in-process SplitScreen interface and delegate from
+SplitScreenImpl.
+
+Change-Id: I5bfde8eeaf7d811a54f15956628c378a19007712
+---
+ .../wm/shell/splitscreen/SplitScreen.java      | 18 ++++++++++++++++++
+ .../splitscreen/SplitScreenController.java     | 10 ++++++++++
+ 2 files changed, 28 insertions(+)
+
+diff --git a/libs/WindowManager/Shell/src/com/android/wm/shell/splitscreen/SplitScreen.java b/libs/WindowManager/Shell/src/com/android/wm/shell/splitscreen/SplitScreen.java
+index f449cab23..b3ad0d517 100644
+--- a/libs/WindowManager/Shell/src/com/android/wm/shell/splitscreen/SplitScreen.java
++++ b/libs/WindowManager/Shell/src/com/android/wm/shell/splitscreen/SplitScreen.java
+@@ -20,6 +20,8 @@ import android.annotation.IntDef;
+ import android.annotation.NonNull;
+ import android.annotation.Nullable;
+ import android.app.ActivityManager;
++import android.app.PendingIntent;
++import android.content.Intent;
+ import android.graphics.Rect;
+ import android.os.Bundle;
+ import android.window.RemoteTransition;
+@@ -107,6 +109,22 @@ public interface SplitScreen {
+             @PersistentSnapPosition int snapPosition, @Nullable RemoteTransition remoteTransition,
+             InstanceId instanceId);
+ 
++    /**
++     * Launches an intent and an existing task into splitscreen in one transition.
++     *
++     * <p>Used by SystemUI features (for example the side panel) that know an application by its
++     * launch intent while the other half of the split is an already running task.
++     *
++     * @param pendingIntent the intent to launch, placed on the {@code splitPosition} side
++     * @param options1      options for the launched intent
++     * @param taskId        the existing task, placed on the opposite side
++     * @param options2      options for the existing task
++     */
++    void startIntentAndTask(PendingIntent pendingIntent, int userId,
++            @Nullable Bundle options1, int taskId, @Nullable Bundle options2,
++            @SplitPosition int splitPosition, @PersistentSnapPosition int snapPosition,
++            @Nullable RemoteTransition remoteTransition, InstanceId instanceId);
++
+     /** Registers listener that gets split screen callback. */
+     void registerSplitScreenListener(@NonNull SplitScreenListener listener,
+             @NonNull Executor executor);
+diff --git a/libs/WindowManager/Shell/src/com/android/wm/shell/splitscreen/SplitScreenController.java b/libs/WindowManager/Shell/src/com/android/wm/shell/splitscreen/SplitScreenController.java
+index b53996c6e..dbb1dbac4 100644
+--- a/libs/WindowManager/Shell/src/com/android/wm/shell/splitscreen/SplitScreenController.java
++++ b/libs/WindowManager/Shell/src/com/android/wm/shell/splitscreen/SplitScreenController.java
+@@ -1156,6 +1156,16 @@ public class SplitScreenController implements SplitDragPolicy.Starter,
+                     remoteTransition, instanceId));
+         }
+ 
++        @Override
++        public void startIntentAndTask(android.app.PendingIntent pendingIntent, int userId,
++                @Nullable Bundle options1, int taskId, @Nullable Bundle options2,
++                int splitPosition, int snapPosition,
++                @Nullable RemoteTransition remoteTransition, InstanceId instanceId) {
++            mMainExecutor.execute(() -> SplitScreenController.this.startIntentAndTask(
++                    pendingIntent, userId, options1, taskId, options2, splitPosition,
++                    snapPosition, remoteTransition, instanceId));
++        }
++
+         @Override
+         public void registerSplitScreenListener(SplitScreenListener listener, Executor executor) {
+             if (mExecutors.containsKey(listener)) return;
+-- 
+2.56.0
+

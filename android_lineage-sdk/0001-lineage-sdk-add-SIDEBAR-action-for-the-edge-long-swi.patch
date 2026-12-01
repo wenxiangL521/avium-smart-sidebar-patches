@@ -1,0 +1,56 @@
+From e2e709abc0ba6c60e5dfaf09b3177a2228a5a655 Mon Sep 17 00:00:00 2001
+From: wenxiangL521 <wenxiangL521@gmail.com>
+Date: Thu, 22 Oct 2026 01:18:30 +0800
+Subject: [PATCH] lineage-sdk: add SIDEBAR action for the edge long swipe
+
+Add DeviceKeysConstants.Action.SIDEBAR so that the edge long swipe can be
+rebound to the Avium smart sidebar, and widen the hardware key action
+validator accordingly.
+
+While at it, fix the off-by-one in Action.fromIntSafe(): the bound compared
+against Action.values().length instead of length - 1, which would have thrown
+ArrayIndexOutOfBoundsException for the newly added last value.
+
+Change-Id: I6a1f0f0d3b7c4a1e9f2b8c5d6e7f8091a2b3c4d5
+---
+ sdk/src/java/lineageos/providers/LineageSettings.java        | 4 +++-
+ .../org/lineageos/internal/util/DeviceKeysConstants.java     | 5 +++--
+ 2 files changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/sdk/src/java/lineageos/providers/LineageSettings.java b/sdk/src/java/lineageos/providers/LineageSettings.java
+index 5875ab5..aebca40 100644
+--- a/sdk/src/java/lineageos/providers/LineageSettings.java
++++ b/sdk/src/java/lineageos/providers/LineageSettings.java
+@@ -361,8 +361,10 @@ public final class LineageSettings {
+     private static final Validator sSecondsFromMidnightValidator =
+             new InclusiveIntegerRangeValidator(0, 86400);
+ 
++    // Upper bound must match the last value of DeviceKeysConstants.Action.
+     private static final Validator sHardwareKeyActionvalidator =
+-            new InclusiveIntegerRangeValidator(0, 13);
++            new InclusiveIntegerRangeValidator(0,
++                    org.lineageos.internal.util.DeviceKeysConstants.Action.values().length - 1);
+ 
+     private static final Validator sAlwaysTrueValidator = new Validator() {
+         @Override
+diff --git a/sdk/src/java/org/lineageos/internal/util/DeviceKeysConstants.java b/sdk/src/java/org/lineageos/internal/util/DeviceKeysConstants.java
+index aa2ae33..1f4b7e5 100644
+--- a/sdk/src/java/org/lineageos/internal/util/DeviceKeysConstants.java
++++ b/sdk/src/java/org/lineageos/internal/util/DeviceKeysConstants.java
+@@ -28,10 +28,11 @@ public class DeviceKeysConstants {
+         KILL_APP,
+         PLAY_PAUSE_MUSIC,
+         SCREENSHOT,
+-        PARTIAL_SCREENSHOT;
++        PARTIAL_SCREENSHOT,
++        SIDEBAR;
+ 
+         public static Action fromIntSafe(int id) {
+-            if (id < NOTHING.ordinal() || id > Action.values().length) {
++            if (id < NOTHING.ordinal() || id >= Action.values().length) {
+                 return NOTHING;
+             }
+             return Action.values()[id];
+-- 
+2.56.0
+

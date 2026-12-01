@@ -1,0 +1,89 @@
+From 3a709ff80f1d543a83e16c72a1e33d2806075ff8 Mon Sep 17 00:00:00 2001
+From: wenxiangL521 <wenxiangL521@gmail.com>
+Date: Mon, 26 Oct 2026 11:55:04 +0800
+Subject: [PATCH 3/4] Launcher3: only list cloned apps in the app drawer
+
+A clone profile also holds every system app, so the drawer showed a second copy
+of Settings, Contacts and friends as soon as an app was cloned. Filter the apps
+of a clone profile the way Settings does: only user installed apps (or packages
+in config_cloneableApps) are really cloned.
+
+Change-Id: I7119ee8db54a264b306d9ba4ff3a14bbb612118b
+---
+ .../android/launcher3/model/LoaderTask.java   | 43 +++++++++++++++++++
+ 1 file changed, 43 insertions(+)
+
+diff --git a/src/com/android/launcher3/model/LoaderTask.java b/src/com/android/launcher3/model/LoaderTask.java
+index d2e6dcc2da5..80d88bb1ac2 100644
+--- a/src/com/android/launcher3/model/LoaderTask.java
++++ b/src/com/android/launcher3/model/LoaderTask.java
+@@ -46,6 +46,9 @@ import android.net.Uri;
+ import android.os.Bundle;
+ import android.os.Trace;
+ import android.os.UserHandle;
++import android.os.UserManager;
++import android.content.pm.UserInfo;
++import android.content.pm.ApplicationInfo;
+ import android.util.Log;
+ import android.util.LongSparseArray;
+ 
+@@ -603,6 +606,40 @@ public class LoaderTask implements Runnable {
+         }
+     }
+ 
++    private boolean isCloneProfile(UserHandle user) {
++        UserManager userManager = mContext.getSystemService(UserManager.class);
++        if (userManager == null) {
++            return false;
++        }
++        try {
++            UserInfo info = userManager.getUserInfo(user.getIdentifier());
++            return info != null && info.isCloneProfile();
++        } catch (Exception e) {
++            return false;
++        }
++    }
++
++    private boolean isCloneableApp(LauncherActivityInfo app) {
++        ApplicationInfo appInfo = app.getApplicationInfo();
++        if (appInfo == null) {
++            return true;
++        }
++        if (!appInfo.isSystemApp() && !appInfo.isResourceOverlay()) {
++            return true;
++        }
++        String[] allowList = mContext.getResources()
++                .getStringArray(com.android.internal.R.array.cloneable_apps);
++        if (allowList == null) {
++            return false;
++        }
++        for (String allowed : allowList) {
++            if (appInfo.packageName.equals(allowed)) {
++                return true;
++            }
++        }
++        return false;
++    }
++
+     private List<LauncherActivityInfo> loadAllApps() {
+         List<LauncherActivityInfo> allActivityList = new ArrayList<>();
+         // Clear the list of apps
+@@ -631,9 +668,15 @@ public class LoaderTask implements Runnable {
+                     isPrivateProfileQuiet = quietMode;
+                 }
+             }
++            // A clone profile also holds every system app, but only the user installed ones were
++            // actually cloned, see AppUtils#getCloneableAppList in Settings.
++            final boolean cloneProfile = isCloneProfile(user);
+             // Create the ApplicationInfos
+             for (int i = 0; i < apps.size(); i++) {
+                 LauncherActivityInfo app = apps.get(i);
++                if (cloneProfile && !isCloneableApp(app)) {
++                    continue;
++                }
+                 AppInfo appInfo = new AppInfo(app, cachedUserInfo,
+                         ApiWrapper.INSTANCE.get(mContext), mPmHelper);
+                 if (Flags.enableSupportForArchiving() && app.getApplicationInfo().isArchived) {
+-- 
+2.56.0
+

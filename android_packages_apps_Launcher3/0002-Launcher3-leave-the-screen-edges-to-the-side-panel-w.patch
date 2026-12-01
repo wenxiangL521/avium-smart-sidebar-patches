@@ -1,0 +1,54 @@
+From 83bfb67a18e3ef700ed28376e3b0caee19131a44 Mon Sep 17 00:00:00 2001
+From: wenxiangL521 <wenxiangL521@gmail.com>
+Date: Fri, 23 Oct 2026 02:48:26 +0800
+Subject: [PATCH 2/4] Launcher3: leave the screen edges to the side panel when
+ it is enabled
+
+LauncherRootView excludes the whole window from system gesture exclusion and
+EdgeSwipeController excludes both edge strips, so the panel gesture never
+reached the system gesture handler on the workspace. Skip both when
+persist.avium.smart_sidebar is set.
+
+Change-Id: I1bd9f9b0c2345d6e7f8091a2b3c4d5e6f70819a2
+---
+ src/com/android/launcher3/LauncherRootView.java | 6 +++++-
+ src/org/avium/launcher/EdgeSwipeController.java | 6 ++++++
+ 2 files changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/src/com/android/launcher3/LauncherRootView.java b/src/com/android/launcher3/LauncherRootView.java
+index b8a0abd9e72..fe8db97644b 100644
+--- a/src/com/android/launcher3/LauncherRootView.java
++++ b/src/com/android/launcher3/LauncherRootView.java
+@@ -129,7 +129,11 @@ public class LauncherRootView extends InsettableFrameLayout {
+             return;
+         }
+         mDisallowBackGesture = disallowBackGesture;
+-        setSystemGestureExclusionRects((mForceHideBackArrow || mDisallowBackGesture)
++        // With the side panel enabled the screen edges belong to the system gesture handler,
++        // otherwise the excluded launcher region swallows the swipe before the panel can see it.
++        final boolean sidebar = android.os.SystemProperties.getBoolean(
++                "persist.avium.smart_sidebar", false);
++        setSystemGestureExclusionRects((!sidebar && (mForceHideBackArrow || mDisallowBackGesture))
+                 ? SYSTEM_GESTURE_EXCLUSION_RECT
+                 : Collections.emptyList());
+     }
+diff --git a/src/org/avium/launcher/EdgeSwipeController.java b/src/org/avium/launcher/EdgeSwipeController.java
+index 1249d2c6196..199d1b77719 100644
+--- a/src/org/avium/launcher/EdgeSwipeController.java
++++ b/src/org/avium/launcher/EdgeSwipeController.java
+@@ -74,6 +74,12 @@ public class EdgeSwipeController implements TouchController {
+ 
+     private void updateSystemGestureExclusion() {
+         View dragLayer = mLauncher.getDragLayer();
++        if (android.os.SystemProperties.getBoolean("persist.avium.smart_sidebar", false)) {
++            // The side panel owns the screen edges: leave the gesture to the system so that a
++            // swipe in + pause opens the panel instead of starting the in-app edge gesture.
++            dragLayer.setSystemGestureExclusionRects(Collections.emptyList());
++            return;
++        }
+         int height = dragLayer.getHeight();
+         int width = dragLayer.getWidth();
+         if (height == 0 || width == 0) return;
+-- 
+2.56.0
+

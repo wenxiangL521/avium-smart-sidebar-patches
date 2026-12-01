@@ -1,0 +1,48 @@
+From fb8323e0b8b527cae0ab560cbf1d180a00931d5f Mon Sep 17 00:00:00 2001
+From: wenxiangL521 <wenxiangL521@gmail.com>
+Date: Thu, 22 Oct 2026 01:18:37 +0800
+Subject: [PATCH 2/5] PhoneWindowManager: add a SIDEBAR key action fallback
+
+The primary trigger for the smart sidebar lives in SystemUI, because only
+EdgeBackGestureHandler knows which edge the long swipe started from. Still add
+the action to performKeyAction() so that a long swipe that somehow bypasses the
+SystemUI hook (for example while SystemUI is restarting) can ask the sidebar to
+open on its default side. The broadcast is only delivered to a receiver holding
+STATUS_BAR_SERVICE, and SystemUI debounces it against the primary path.
+
+Change-Id: I8c3d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f
+---
+ .../server/policy/PhoneWindowManager.java       | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/services/core/java/com/android/server/policy/PhoneWindowManager.java b/services/core/java/com/android/server/policy/PhoneWindowManager.java
+index e9005f977..b6d5675a4 100644
+--- a/services/core/java/com/android/server/policy/PhoneWindowManager.java
++++ b/services/core/java/com/android/server/policy/PhoneWindowManager.java
+@@ -2357,6 +2357,23 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+                 takeScreenshot(TAKE_SCREENSHOT_SELECTED_REGION, SCREENSHOT_KEY_OTHER);
+                 notifyKeyGestureCompleted(event, KeyGestureEvent.KEY_GESTURE_TYPE_TAKE_SCREENSHOT);
+                 break;
++            case SIDEBAR: {
++                // Fallback only. The primary trigger lives in SystemUI's
++                // EdgeBackGestureHandler, which is the only place that knows which edge the
++                // gesture started from. Reaching this point means that hook did not run (for
++                // example because the gesture was handled while SystemUI was restarting), so ask
++                // SystemUI to open the panel on its default side. SystemUI de-duplicates this
++                // against the primary path.
++                if (SystemProperties.getBoolean(
++                        "persist.avium.smart_sidebar", false)) {
++                    final Intent intent = new Intent(
++                            "com.android.systemui.action.SMART_SIDEBAR_OPEN");
++                    intent.setPackage("com.android.systemui");
++                    intent.addFlags(Intent.FLAG_RECEIVER_REGISTERED_ONLY);
++                    mContext.sendBroadcastAsUser(intent, UserHandle.CURRENT);
++                }
++                break;
++            }
+             default:
+                 break;
+         }
+-- 
+2.56.0
+
