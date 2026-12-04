@@ -1,0 +1,348 @@
+From 8f7b4b963c17bf13ffe713daa0fb1b0dfa184868 Mon Sep 17 00:00:00 2001
+From: wenxiangL521 <wenxiangL521@gmail.com>
+Date: Thu, 22 Oct 2026 03:17:06 +0800
+Subject: [PATCH 3/4] SystemUI: open the side panel after a short swipe and a
+ pause
+
+Trigger the smart sidebar solely via a dedicated short-swipe + hold state
+machine in EdgeBackGestureHandler instead of coupling it to Lineage's edge
+long swipe action:
+
+* At ACTION_DOWN, gate upfront via SmartSidebarManager.canStartGesture()
+  (master switch, allowed edge, keyguard, landscape toggle) so disabled
+  states never vibrate or swallow normal back gestures.
+* Phase 1 (before smart_sidebar_trigger_distance_dp, 32dp default): only
+  reject vertical swipes relative to ACTION_DOWN after crossing touchSlop,
+  leaving room for natural thumb arcs.
+* Phase 2 (after reaching the inward trigger distance): wait for the finger
+  to rest for smart_sidebar_hold_delay_ms (300ms default) using a
+  density-scaled hold slop (8dp), without cancelling on local vertical
+  micro-jitter; retracting back towards the edge pauses the timer.
+* On hold timeout: play a crisp predefined haptic click (with oneshot
+  fallback) and arm release-to-open without popping up under the finger.
+* Sliding back towards the edge by 24dp cancels only the pending panel open
+  and leaves the normal back gesture intact; releasing while ready cancels
+  the back pipeline and opens the panel.
+
+Change-Id: I89dfad6dcab63aed60f07b6d74288d9f9407c25f
+---
+ .../gestural/EdgeBackGestureHandler.java      | 214 +++++++++++++++++-
+ 1 file changed, 213 insertions(+), 1 deletion(-)
+
+diff --git a/packages/SystemUI/src/com/android/systemui/navigationbar/gestural/EdgeBackGestureHandler.java b/packages/SystemUI/src/com/android/systemui/navigationbar/gestural/EdgeBackGestureHandler.java
+index 55f4a191c..e72c9b410 100644
+--- a/packages/SystemUI/src/com/android/systemui/navigationbar/gestural/EdgeBackGestureHandler.java
++++ b/packages/SystemUI/src/com/android/systemui/navigationbar/gestural/EdgeBackGestureHandler.java
+@@ -54,10 +54,14 @@ import android.graphics.Rect;
+ import android.graphics.Region;
+ import android.hardware.display.DisplayManager;
+ import android.hardware.input.InputManager;
++import android.provider.Settings;
+ import android.icu.text.SimpleDateFormat;
+ import android.os.Handler;
+ import android.os.RemoteException;
+ import android.os.SystemClock;
++import android.os.VibrationEffect;
++import android.os.Vibrator;
++import android.os.UserHandle;
+ import android.os.SystemProperties;
+ import android.os.Trace;
+ import android.provider.DeviceConfig;
+@@ -96,6 +100,8 @@ import com.android.systemui.plugins.FalsingManager;
+ import com.android.systemui.plugins.NavigationEdgeBackPlugin;
+ import com.android.systemui.res.R;
+ import com.android.systemui.smartsidebar.SmartSidebarManager;
++
++import org.avium.smartsidebar.SmartSidebarConfig;
+ import com.android.systemui.settings.UserTracker;
+ import com.android.systemui.shared.system.ActivityManagerWrapper;
+ import com.android.systemui.shared.system.InputChannelCompat;
+@@ -152,6 +158,20 @@ public class EdgeBackGestureHandler {
+     private static final int MAX_NUM_LOGGED_PREDICTIONS = 10;
+     private static final int MAX_NUM_LOGGED_GESTURES = 10;
+ 
++    /**
++     * Radius (in dp) within which finger micro-jitter still counts as "resting" during the side
++     * panel hold delay.
++     */
++    private static final float SIDEBAR_HOLD_SLOP_DP = 8f;
++    /** Distance (in dp) the finger must slide back towards the edge to cancel a ready panel. */
++    private static final float SIDEBAR_REVERSAL_SLOP_DP = 24f;
++    /** Vertical-to-horizontal ratio beyond which an initial edge swipe is treated as scrolling. */
++    private static final float SIDEBAR_VERTICAL_RATIO = 1.25f;
++    /** Retracting closer than this fraction of the trigger distance resets the hold timer. */
++    private static final float SIDEBAR_HOLD_RETRACT_RATIO = 0.6f;
++
++    private static final boolean DEBUG_SIDEBAR = Log.isLoggable(TAG, Log.DEBUG);
++
+     public static final boolean DEBUG_MISSING_GESTURE = false;
+     public static final String DEBUG_MISSING_GESTURE_TAG = "NoBackGesture";
+ 
+@@ -304,8 +324,58 @@ public class EdgeBackGestureHandler {
+     @SystemUiStateFlags
+     private long mSysUiFlags;
+     private float mLongSwipeWidth;
++    private int mSmartSidebarHoldDelayMs = SmartSidebarConfig.DEFAULT_HOLD_DELAY_MS;
++    private int mSidebarTriggerDistancePx = 88;
++    private float mSidebarHoldSlopSqPx = 64f;
++    private float mSidebarReversalSlopPx = 66f;
+     private SmartSidebarManager mSmartSidebarManager;
+ 
++    /** Short swipe + pause trigger: armed on ACTION_DOWN when the panel is allowed on this edge. */
++    private boolean mSidebarHoldArmed;
++    private boolean mSidebarHoldFired;
++    private boolean mSidebarHoldDistanceReached;
++    /** Furthest inward distance reached when the panel became ready, for reversal cancellation. */
++    private float mSidebarPeakDx;
++    private float mSidebarHoldAnchorX;
++    private float mSidebarHoldAnchorY;
++
++    private final Runnable mSidebarHoldRunnable = () -> {
++        if (!mSidebarHoldArmed || mSidebarHoldFired || !mAllowGesture) {
++            return;
++        }
++        if (mSmartSidebarManager == null
++                || !mSmartSidebarManager.canStartGesture(mIsOnLeftEdge)) {
++            cancelSidebarHold();
++            return;
++        }
++        // The pause only arms the trigger: give haptic confirmation and open when the finger is
++        // lifted so the panel never pops up underneath the finger.
++        mSidebarHoldFired = true;
++        final float inwardDx = mIsOnLeftEdge
++                ? (mSidebarHoldAnchorX - mDownPoint.x)
++                : (mDownPoint.x - mSidebarHoldAnchorX);
++        mSidebarPeakDx = Math.max(0f, inwardDx);
++        if (DEBUG_SIDEBAR) Log.d(TAG, "sidebar: hold ready");
++        vibrateSidebarHold();
++    };
++
++    private void vibrateSidebarHold() {
++        try {
++            final Vibrator vibrator = mContext.getSystemService(Vibrator.class);
++            if (vibrator != null && vibrator.hasVibrator()) {
++                final VibrationEffect effect =
++                        vibrator.areAllEffectsSupported(VibrationEffect.EFFECT_CLICK)
++                                == Vibrator.VIBRATION_EFFECT_SUPPORT_YES
++                                ? VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK)
++                                : VibrationEffect.createOneShot(
++                                        18, VibrationEffect.DEFAULT_AMPLITUDE);
++                vibrator.vibrate(effect);
++            }
++        } catch (Exception e) {
++            Log.w(TAG, "sidebar hold vibration failed", e);
++        }
++    }
++
+     // For Tf-Lite model.
+     private BackGestureTfClassifierProvider mBackGestureTfClassifierProvider;
+     private Map<String, Integer> mVocab;
+@@ -365,6 +435,9 @@ public class EdgeBackGestureHandler {
+ 
+                 @Override
+                 public void cancelBack() {
++                    // The swipe was reversed (or the gesture was cancelled): drop a pending panel
++                    // open as well so it never appears after the user cancelled back.
++                    cancelSidebarHold();
+                     if (mBackAnimation != null) {
+                         mBackAnimation.setTriggerBack(false);
+                     }
+@@ -635,6 +708,25 @@ public class EdgeBackGestureHandler {
+         mContext.getContentResolver().notifyChange(LineageSettings.System.getUriFor(
+                 LineageSettings.System.KEY_EDGE_LONG_SWIPE_ACTION), null);
+ 
++        // The trigger distance and hold delay are configured per user in SmartSidebarConfig.
++        mContext.getContentResolver().registerContentObserver(
++                Settings.System.getUriFor(SmartSidebarConfig.KEY_HOLD_DELAY_MS),
++                false, new ContentObserver(mUiThreadContext.getHandler()) {
++                    @Override
++                    public void onChange(boolean selfChange) {
++                        updateSmartSidebarHoldDelay();
++                    }
++                });
++        mContext.getContentResolver().registerContentObserver(
++                Settings.System.getUriFor(SmartSidebarConfig.KEY_TRIGGER_DISTANCE_DP),
++                false, new ContentObserver(mUiThreadContext.getHandler()) {
++                    @Override
++                    public void onChange(boolean selfChange) {
++                        updateSmartSidebarHoldDelay();
++                    }
++                });
++        updateSmartSidebarHoldDelay();
++
+         // Reduce the default touch slop to ensure that we can intercept the gesture
+         // before the app starts to react to it.
+         // TODO(b/130352502) Tune this value and extract into a constant
+@@ -935,6 +1027,34 @@ public class EdgeBackGestureHandler {
+         return mIsButtonForcedVisible;
+     }
+ 
++    private void scheduleSidebarHold() {
++        final Handler handler = mUiThreadContext.getHandler();
++        handler.removeCallbacks(mSidebarHoldRunnable);
++        if (!mSidebarHoldArmed || mSidebarHoldFired) {
++            return;
++        }
++        handler.postDelayed(mSidebarHoldRunnable, mSmartSidebarHoldDelayMs);
++    }
++
++    private void cancelSidebarHold() {
++        mSidebarHoldArmed = false;
++        mSidebarHoldFired = false;
++        mSidebarHoldDistanceReached = false;
++        mUiThreadContext.getHandler().removeCallbacks(mSidebarHoldRunnable);
++    }
++
++    private void updateSmartSidebarHoldDelay() {
++        mSmartSidebarHoldDelayMs = SmartSidebarConfig.getHoldDelayMs(
++                mContext.getContentResolver(), UserHandle.USER_CURRENT);
++        final float density = mContext.getResources().getDisplayMetrics().density;
++        final int dp = SmartSidebarConfig.getTriggerDistanceDp(
++                mContext.getContentResolver(), UserHandle.USER_CURRENT);
++        mSidebarTriggerDistancePx = Math.max(1, (int) (dp * density));
++        final float holdSlopPx = SIDEBAR_HOLD_SLOP_DP * density;
++        mSidebarHoldSlopSqPx = holdSlopPx * holdSlopPx;
++        mSidebarReversalSlopPx = SIDEBAR_REVERSAL_SLOP_DP * density;
++    }
++
+     private void updateLongSwipeWidth() {
+         if (!mIsEnabled) {
+             return;
+@@ -1176,6 +1296,7 @@ public class EdgeBackGestureHandler {
+     private void cancelGesture(MotionEvent ev) {
+         // Send action cancel to reset all the touch events
+         mAllowGesture = false;
++        cancelSidebarHold();
+         mLogGesture = false;
+         mInRejectedExclusion = false;
+         MotionEvent cancelEv = MotionEvent.obtain(ev);
+@@ -1250,6 +1371,7 @@ public class EdgeBackGestureHandler {
+             mMLResults = 0;
+             mLogGesture = false;
+             mInRejectedExclusion = false;
++            cancelSidebarHold();
+             boolean isWithinInsets = isWithinInsets((int) ev.getX(), (int) ev.getY());
+             boolean isBackAllowedCommon = !mDisabledForQuickstep && mIsBackGestureAllowed
+                     && !mGestureBlockingActivityRunning.get()
+@@ -1274,6 +1396,20 @@ public class EdgeBackGestureHandler {
+                     mAllowGesture = mAllowGesture && !isButtonPressFromMouse(ev);
+                 }
+             }
++            if (mAllowGesture && mSmartSidebarManager != null
++                    && mSmartSidebarManager.canStartGesture(mIsOnLeftEdge)) {
++                // Short swipe + pause: arm upfront only when the edge, orientation and keyguard
++                // all allow the panel right now.
++                mSidebarHoldArmed = true;
++                mSidebarHoldFired = false;
++                mSidebarHoldDistanceReached = false;
++                mSidebarPeakDx = 0f;
++                mSidebarHoldAnchorX = ev.getX();
++                mSidebarHoldAnchorY = ev.getY();
++                if (DEBUG_SIDEBAR) Log.d(TAG, "sidebar: armed, left=" + mIsOnLeftEdge
++                        + " triggerPx=" + mSidebarTriggerDistancePx
++                        + " holdMs=" + mSmartSidebarHoldDelayMs);
++            }
+             if (mAllowGesture) {
+                 if (DesktopExperienceFlags.ENABLE_MULTIDISPLAY_TRACKPAD_BACK_GESTURE.isTrue()) {
+                     displayBackGestureHandler.setIsLeftPanel(mIsOnLeftEdge);
+@@ -1309,6 +1445,62 @@ public class EdgeBackGestureHandler {
+                             ? displayBackGestureHandler.getExcludeRegion() : mExcludeRegion));
+         } else if (mAllowGesture || mLogGesture) {
+             boolean mLastFrameThresholdCrossed = mThresholdCrossed;
++            final float inwardDx = mIsOnLeftEdge
++                    ? (ev.getX() - mDownPoint.x)
++                    : (mDownPoint.x - ev.getX());
++            if (mSidebarHoldFired) {
++                if (action == MotionEvent.ACTION_MOVE) {
++                    // The panel is pending (haptic feedback already fired). Sliding back towards
++                    // the edge drops only the pending panel open so the swipe remains a normal
++                    // back gesture.
++                    final float dx = Math.max(0f, inwardDx);
++                    mSidebarPeakDx = Math.max(mSidebarPeakDx, dx);
++                    if (mSidebarPeakDx - dx > mSidebarReversalSlopPx) {
++                        if (DEBUG_SIDEBAR) Log.d(TAG, "sidebar: reversed after hold, cancelled");
++                        cancelSidebarHold();
++                    }
++                } else if (action == MotionEvent.ACTION_CANCEL) {
++                    cancelSidebarHold();
++                }
++            } else if (mSidebarHoldArmed) {
++                if (action == MotionEvent.ACTION_MOVE) {
++                    if (!mSidebarHoldDistanceReached) {
++                        // Phase 1: check direction relative to ACTION_DOWN only after exceeding
++                        // touchSlop so initial thumb arcs or micro-jitter do not cancel early.
++                        final float totalDx = Math.abs(ev.getX() - mDownPoint.x);
++                        final float totalDy = Math.abs(ev.getY() - mDownPoint.y);
++                        if (totalDx * totalDx + totalDy * totalDy > mTouchSlop * mTouchSlop
++                                && totalDy > totalDx * SIDEBAR_VERTICAL_RATIO) {
++                            if (DEBUG_SIDEBAR) Log.d(TAG, "sidebar: vertical swipe, cancelled");
++                            cancelSidebarHold();
++                        } else if (inwardDx >= mSidebarTriggerDistancePx) {
++                            mSidebarHoldDistanceReached = true;
++                            mSidebarHoldAnchorX = ev.getX();
++                            mSidebarHoldAnchorY = ev.getY();
++                            scheduleSidebarHold();
++                        }
++                    } else {
++                        // Phase 2: once past trigger distance, tolerate micro-jitter in any
++                        // direction within the density-scaled hold slop; retracting towards the
++                        // edge resets to phase 1, while larger movement restarts the hold timer.
++                        if (inwardDx < mSidebarTriggerDistancePx * SIDEBAR_HOLD_RETRACT_RATIO) {
++                            mSidebarHoldDistanceReached = false;
++                            mUiThreadContext.getHandler().removeCallbacks(mSidebarHoldRunnable);
++                        } else {
++                            final float dx = ev.getX() - mSidebarHoldAnchorX;
++                            final float dy = ev.getY() - mSidebarHoldAnchorY;
++                            if (dx * dx + dy * dy > mSidebarHoldSlopSqPx) {
++                                mSidebarHoldAnchorX = ev.getX();
++                                mSidebarHoldAnchorY = ev.getY();
++                                scheduleSidebarHold();
++                            }
++                        }
++                    }
++                } else if (action == MotionEvent.ACTION_UP
++                        || action == MotionEvent.ACTION_CANCEL) {
++                    cancelSidebarHold();
++                }
++            }
+             if (!mThresholdCrossed) {
+                 mEndPoint.x = (int) ev.getX();
+                 mEndPoint.y = (int) ev.getY();
+@@ -1337,7 +1529,12 @@ public class EdgeBackGestureHandler {
+                         mDeferSetIsOnLeftEdge = false;
+                     }
+ 
+-                    if ((ev.getEventTime() - ev.getDownTime()) > mLongPressTimeout) {
++                    // A long press normally aborts the gesture. Once the finger has swiped past
++                    // the trigger distance and is pausing for the side panel (which can exceed
++                    // the system long press timeout), keep the gesture alive until the hold timer
++                    // or reversal check decides; stationary edge long presses still time out.
++                    if (!mSidebarHoldDistanceReached
++                            && (ev.getEventTime() - ev.getDownTime()) > mLongPressTimeout) {
+                         if (mAllowGesture) {
+                             logGesture(SysUiStatsLog.BACK_GESTURE__TYPE__INCOMPLETE_LONG_PRESS);
+                             cancelGesture(ev);
+@@ -1381,6 +1578,21 @@ public class EdgeBackGestureHandler {
+             }
+ 
+             if (mAllowGesture) {
++                if (action == MotionEvent.ACTION_UP && mSidebarHoldFired) {
++                    // Released after the pause: swallow the back pipeline (no navigation and no
++                    // predictive back commit) and open the side panel instead.
++                    final boolean left = mIsOnLeftEdge;
++                    final float y = ev.getY();
++                    cancelSidebarHold();
++                    final MotionEvent cancelEv = MotionEvent.obtain(ev);
++                    cancelEv.setAction(MotionEvent.ACTION_CANCEL);
++                    cancelGesture(cancelEv);
++                    cancelEv.recycle();
++                    if (mSmartSidebarManager != null) {
++                        mSmartSidebarManager.openFromGesture(left, y);
++                    }
++                    return;
++                }
+                 // forward touch
+                 if (DesktopExperienceFlags.ENABLE_MULTIDISPLAY_TRACKPAD_BACK_GESTURE.isTrue()) {
+                     displayBackGestureHandler.onMotionEvent(ev);
+-- 
+2.56.0

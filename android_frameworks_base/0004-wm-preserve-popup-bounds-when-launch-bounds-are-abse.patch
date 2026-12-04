@@ -1,7 +1,7 @@
 From 4bd08b98e0e59a4635bf912c95a845948ef69c43 Mon Sep 17 00:00:00 2001
 From: wenxiangL521 <wenxiangL521@gmail.com>
 Date: Sat, 31 Oct 2026 21:49:36 +0800
-Subject: [PATCH 5/5] wm: preserve popup bounds when launch bounds are absent
+Subject: [PATCH 4/4] wm: preserve popup bounds when launch bounds are absent
 
 Popup window modes were accepted as having usable launch bounds even
 when ActivityOptions did not contain any bounds. Moving a recent task

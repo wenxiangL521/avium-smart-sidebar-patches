@@ -1,16 +1,12 @@
 From 6d1087cef6a7d0959c2f0ceb352084c740f7b710 Mon Sep 17 00:00:00 2001
 From: wenxiangL521 <wenxiangL521@gmail.com>
 Date: Thu, 22 Oct 2026 01:18:37 +0800
-Subject: [PATCH 1/5] SystemUI: add the smart sidebar bridge and the edge long
- swipe hook
+Subject: [PATCH 1/4] SystemUI: add the smart sidebar bridge
 
 Add the SystemUI side of the side panel: a SmartSidebarManager that owns the
 connection to the panel app, is started from the edge gesture handler, forwards
 the environment (foreground app, user, unlocked state) to it and exposes the
 launch, mini window and split screen helpers the panel uses.
-
-The edge long swipe path is hooked up as well, so that a long swipe with a
-pause can open the panel.
 
 The CoreStartable binding is not picked up by the SystemUI component on this
 tree, so the bridge is started from EdgeBackGestureHandler, which already holds
@@ -21,10 +17,10 @@ Change-Id: I7b323401bd52f93f7e062b7e4f45ed5f7d1fba52
  packages/SystemUI/Android.bp                  |   1 +
  packages/SystemUI/AndroidManifest.xml         |   3 +
  .../systemui/dagger/SysUIComponent.java       |   2 +
- .../gestural/EdgeBackGestureHandler.java      |  39 +-
- .../smartsidebar/SmartSidebarManager.java     | 544 ++++++++++++++++++
+ .../gestural/EdgeBackGestureHandler.java      |   8 +-
+ .../smartsidebar/SmartSidebarManager.java     | 510 ++++++++++++++++++
  .../smartsidebar/SmartSidebarModule.java      |  34 ++
- 6 files changed, 620 insertions(+), 3 deletions(-)
+ 6 files changed, 557 insertions(+), 1 deletion(-)
  create mode 100644 packages/SystemUI/src/com/android/systemui/smartsidebar/SmartSidebarManager.java
  create mode 100644 packages/SystemUI/src/com/android/systemui/smartsidebar/SmartSidebarModule.java
 
@@ -75,7 +71,7 @@ index f65e8488b..28480a9f2 100644
          SystemUICoreStartableModule.class,
          WallpaperModule.class})
 diff --git a/packages/SystemUI/src/com/android/systemui/navigationbar/gestural/EdgeBackGestureHandler.java b/packages/SystemUI/src/com/android/systemui/navigationbar/gestural/EdgeBackGestureHandler.java
-index 12cb7aeb9..60a076720 100644
+index 12cb7aeb9..55f4a191c 100644
 --- a/packages/SystemUI/src/com/android/systemui/navigationbar/gestural/EdgeBackGestureHandler.java
 +++ b/packages/SystemUI/src/com/android/systemui/navigationbar/gestural/EdgeBackGestureHandler.java
 @@ -95,6 +95,7 @@ import com.android.systemui.navigationbar.gestural.domain.TaskMatcher;
@@ -86,37 +82,15 @@ index 12cb7aeb9..60a076720 100644
  import com.android.systemui.settings.UserTracker;
  import com.android.systemui.shared.system.ActivityManagerWrapper;
  import com.android.systemui.shared.system.InputChannelCompat;
-@@ -303,6 +304,12 @@ public class EdgeBackGestureHandler {
+@@ -303,6 +304,7 @@ public class EdgeBackGestureHandler {
      @SystemUiStateFlags
      private long mSysUiFlags;
      private float mLongSwipeWidth;
-+    private Action mEdgeLongSwipeAction = Action.NOTHING;
-+    /** True once the long swipe threshold of the current gesture has been crossed. */
-+    private boolean mLongSwipeTriggered;
-+    /** Which edge the current long swipe started from. */
-+    private boolean mLongSwipeFromLeft;
 +    private SmartSidebarManager mSmartSidebarManager;
  
      // For Tf-Lite model.
      private BackGestureTfClassifierProvider mBackGestureTfClassifierProvider;
-@@ -378,6 +385,16 @@ public class EdgeBackGestureHandler {
- 
-                 @Override
-                 public void setTriggerLongSwipe(boolean triggerLongSwipe) {
-+                    if (triggerLongSwipe) {
-+                        if (mEdgeLongSwipeAction == Action.SIDEBAR
-+                                && mSmartSidebarManager != null
-+                                && mSmartSidebarManager.isEnabled()) {
-+                            mLongSwipeTriggered = true;
-+                            mLongSwipeFromLeft = mIsOnLeftEdge;
-+                        }
-+                    } else {
-+                        mLongSwipeTriggered = false;
-+                    }
-                     if (mBackAnimation != null) {
-                         mBackAnimation.setTriggerLongSwipe(triggerLongSwipe);
-                     }
-@@ -495,7 +512,8 @@ public class EdgeBackGestureHandler {
+@@ -495,7 +497,8 @@ public class EdgeBackGestureHandler {
              JavaAdapter javaAdapter,
              DisplayManager displayManager,
              DisplayBackGestureHandlerImpl.Factory displayBackGestureHandlerFactory,
@@ -126,68 +100,23 @@ index 12cb7aeb9..60a076720 100644
          mContext = context;
          mMainDisplayId = context.getDisplayId();
          mUiThreadContext = uiThreadContext;
-@@ -521,6 +539,7 @@ public class EdgeBackGestureHandler {
+@@ -521,6 +524,10 @@ public class EdgeBackGestureHandler {
          mDisplayManager = displayManager;
          mDisplayBackGestureHandlerFactory = displayBackGestureHandlerFactory;
          mDesktopState = desktopState;
 +        mSmartSidebarManager = smartSidebarManager;
++        // Make sure the bridge is up even if the CoreStartable registration is not picked up
++        // by the component (the gesture handler is created early and always has the instance).
++        mSmartSidebarManager.start();
  
          ComponentName recentsComponentName = ComponentName.unflattenFromString(
                  context.getString(com.android.internal.R.string.config_recentsComponentName));
-@@ -618,10 +637,11 @@ public class EdgeBackGestureHandler {
-                 false, new ContentObserver(mUiThreadContext.getHandler()) {
-                     @Override
-                     public void onChange(boolean selfChange) {
--                        mIsLongSwipeEnabled = Action.fromIntSafe(
-+                        mEdgeLongSwipeAction = Action.fromIntSafe(
-                                 LineageSettings.System.getInt(mContext.getContentResolver(),
-                                         LineageSettings.System.KEY_EDGE_LONG_SWIPE_ACTION,
--                                        Action.NOTHING.ordinal())) != Action.NOTHING;
-+                                        Action.NOTHING.ordinal()));
-+                        mIsLongSwipeEnabled = mEdgeLongSwipeAction != Action.NOTHING;
-                         updateLongSwipeWidth();
-                     }
-                 });
-@@ -1169,6 +1189,7 @@ public class EdgeBackGestureHandler {
-     private void cancelGesture(MotionEvent ev) {
-         // Send action cancel to reset all the touch events
-         mAllowGesture = false;
-+        mLongSwipeTriggered = false;
-         mLogGesture = false;
-         mInRejectedExclusion = false;
-         MotionEvent cancelEv = MotionEvent.obtain(ev);
-@@ -1243,6 +1264,7 @@ public class EdgeBackGestureHandler {
-             mMLResults = 0;
-             mLogGesture = false;
-             mInRejectedExclusion = false;
-+            mLongSwipeTriggered = false;
-             boolean isWithinInsets = isWithinInsets((int) ev.getX(), (int) ev.getY());
-             boolean isBackAllowedCommon = !mDisabledForQuickstep && mIsBackGestureAllowed
-                     && !mGestureBlockingActivityRunning.get()
-@@ -1374,6 +1396,17 @@ public class EdgeBackGestureHandler {
-             }
- 
-             if (mAllowGesture) {
-+                if (action == MotionEvent.ACTION_UP && mLongSwipeTriggered) {
-+                    // The panel opens on release: the long swipe detection itself stays fully
-+                    // owned by BackPanelController / BackAnimationController, we only act on its
-+                    // result. See docs/smart-sidebar-design.md.
-+                    final boolean left = mLongSwipeFromLeft;
-+                    final float y = ev.getY();
-+                    mLongSwipeTriggered = false;
-+                    if (mSmartSidebarManager != null && mSmartSidebarManager.isEnabled()) {
-+                        mSmartSidebarManager.openFromGesture(left, y);
-+                    }
-+                }
-                 // forward touch
-                 if (DesktopExperienceFlags.ENABLE_MULTIDISPLAY_TRACKPAD_BACK_GESTURE.isTrue()) {
-                     displayBackGestureHandler.onMotionEvent(ev);
 diff --git a/packages/SystemUI/src/com/android/systemui/smartsidebar/SmartSidebarManager.java b/packages/SystemUI/src/com/android/systemui/smartsidebar/SmartSidebarManager.java
 new file mode 100644
-index 000000000..73d7e3c93
+index 000000000..a1b2c3d4e
 --- /dev/null
 +++ b/packages/SystemUI/src/com/android/systemui/smartsidebar/SmartSidebarManager.java
-@@ -0,0 +1,544 @@
+@@ -0,0 +1,510 @@
 +/*
 + * Copyright (C) 2026 The AviumUI Project
 + *
@@ -220,7 +149,6 @@ index 000000000..73d7e3c93
 +import android.content.IntentFilter;
 +import android.content.ServiceConnection;
 +import android.content.res.Configuration;
-+import android.graphics.Rect;
 +import android.os.Handler;
 +import android.os.Looper;
 +import android.os.RemoteException;
@@ -228,32 +156,26 @@ index 000000000..73d7e3c93
 +import android.os.UserHandle;
 +import android.util.Log;
 +
-+import androidx.annotation.Nullable;
-+
++import com.android.internal.logging.InstanceId;
 +import com.android.systemui.CoreStartable;
 +import com.android.systemui.dagger.SysUISingleton;
 +import com.android.systemui.dump.DumpManager;
++import com.android.wm.shell.shared.split.SplitScreenConstants;
++import com.android.wm.shell.splitscreen.SplitScreen;
 +
 +import org.avium.smartsidebar.ISmartSidebar;
 +import org.avium.smartsidebar.ISmartSidebarHost;
 +import org.avium.smartsidebar.SmartSidebarConfig;
 +import org.avium.smartsidebar.SmartSidebarContract;
 +
-+import com.android.internal.logging.InstanceId;
-+import com.android.wm.shell.shared.split.SplitScreenConstants;
-+import com.android.wm.shell.splitscreen.SplitScreen;
-+
 +import java.io.PrintWriter;
 +import java.util.ArrayDeque;
 +import java.util.ArrayList;
-+import java.util.List;
 +import java.util.Optional;
 +import java.util.concurrent.ExecutorService;
 +import java.util.concurrent.Executors;
 +
 +import javax.inject.Inject;
-+
-+import lineageos.providers.LineageSettings;
 +
 +/**
 + * SystemUI side bridge to the smart sidebar application.
@@ -262,8 +184,8 @@ index 000000000..73d7e3c93
 + * <ul>
 + *     <li>bind / unbind the {@code org.avium.smartsidebar.SidebarService};</li>
 + *     <li>push the environment (allowed, foreground package, recents, user) to it;</li>
-+ *     <li>receive {@link #openFromGesture(boolean, float)} from the edge long swipe and forward it;
-+ *     </li>
++ *     <li>receive {@link #openFromGesture(boolean, float)} from the edge short-swipe + hold
++ *     gesture and forward it;</li>
 + *     <li>perform the operations that only SystemUI can do (split screen).</li>
 + * </ul>
 + *
@@ -275,9 +197,9 @@ index 000000000..73d7e3c93
 +public class SmartSidebarManager implements CoreStartable {
 +
 +    private static final String TAG = "SmartSidebar";
-+    private static final boolean DEBUG = true;
++    private static final boolean DEBUG = Log.isLoggable(TAG, Log.DEBUG);
 +
-+    /** Safety net against the PhoneWindowManager fallback broadcast + gesture double trigger. */
++    /** Safety net against rapid duplicate triggers. */
 +    private static final long OPEN_DEBOUNCE_MS = 800;
 +
 +    /** Delay before we try to re-bind a sidebar service that went away. */
@@ -323,13 +245,8 @@ index 000000000..73d7e3c93
 +        }
 +
 +        @Override
-+        public void onRequestMiniWindow(ComponentName component, Rect bounds, int userId) {
-+            mMainHandler.post(() -> launchMiniWindow(component, bounds, userId));
-+        }
-+
-+        @Override
-+        public void onRequestSplit(ComponentName component, int side) {
-+            mMainHandler.post(() -> requestSplit(component, side));
++        public void onRequestSplit(ComponentName component, int side, int userId) {
++            mMainHandler.post(() -> requestSplit(component, side, userId));
 +        }
 +
 +        @Override
@@ -397,19 +314,6 @@ index 000000000..73d7e3c93
 +        }
 +    };
 +
-+    private final BroadcastReceiver mFallbackReceiver = new BroadcastReceiver() {
-+        @Override
-+        public void onReceive(Context context, Intent intent) {
-+            if (!SmartSidebarContract.ACTION_OPEN_FROM_GESTURE.equals(intent.getAction())) {
-+                return;
-+            }
-+            final boolean left = intent.getBooleanExtra(SmartSidebarContract.EXTRA_LEFT, false);
-+            final float y = intent.getFloatExtra(SmartSidebarContract.EXTRA_Y, 0f);
-+            if (DEBUG) Log.d(TAG, "fallback open request, left=" + left);
-+            openFromGesture(left, y);
-+        }
-+    };
-+
 +    private final BroadcastReceiver mUserSwitchReceiver = new BroadcastReceiver() {
 +        @Override
 +        public void onReceive(Context context, Intent intent) {
@@ -473,7 +377,7 @@ index 000000000..73d7e3c93
 +                return;
 +            }
 +            mLastOpenUptime = now;
-+            if (!isAllowedNow()) {
++            if (!isAllowedNow() || !allowsEdge(left)) {
 +                if (DEBUG) Log.d(TAG, "openFromGesture: not allowed now");
 +                return;
 +            }
@@ -491,6 +395,23 @@ index 000000000..73d7e3c93
 +
 +    public boolean isEnabled() {
 +        return SmartSidebarConfig.isEnabled();
++    }
++
++    /** Whether the given edge is allowed to open the panel for the current user. */
++    public boolean allowsEdge(boolean left) {
++        final ContentResolver cr = mContext.getContentResolver();
++        final int userId = currentUserId();
++        return left ? SmartSidebarConfig.allowsLeftEdge(cr, userId)
++                : SmartSidebarConfig.allowsRightEdge(cr, userId);
++    }
++
++    /**
++     * Whether a short-swipe + hold gesture on the given edge is allowed to arm right now. Checked
++     * upfront at ACTION_DOWN so disabled edges, keyguard and disabled landscape orientations never
++     * vibrate or swallow a normal back gesture.
++     */
++    public boolean canStartGesture(boolean left) {
++        return isAllowedNow() && allowsEdge(left);
 +    }
 +
 +    // ------------------------------------------------------------------------------------
@@ -536,9 +457,8 @@ index 000000000..73d7e3c93
 +        if (landscape && !SmartSidebarConfig.isLandscapeEnabled(cr, userId)) {
 +            return false;
 +        }
-+        final boolean locked = mContext.getSystemService(KeyguardManager.class)
-+                .isKeyguardLocked();
-+        if (locked) {
++        final KeyguardManager km = mContext.getSystemService(KeyguardManager.class);
++        if (km != null && km.isKeyguardLocked()) {
 +            return false;
 +        }
 +        return true;
@@ -589,12 +509,7 @@ index 000000000..73d7e3c93
 +    // Requests that only SystemUI can perform
 +    // ------------------------------------------------------------------------------------
 +
-+    private void launchMiniWindow(ComponentName component, Rect bounds, int userId) {
-+        // TODO(Phase 4): use ActivityOptions + LauncherApps from SystemUI when the app cannot.
-+        Log.w(TAG, "onRequestMiniWindow not implemented yet: " + component);
-+    }
-+
-+    private void requestSplit(ComponentName component, int side) {
++    private void requestSplit(ComponentName component, int side, int requestedUserId) {
 +        if (component == null) {
 +            reportError(SmartSidebarContract.ERROR_APP_NOT_FOUND, "split: null component");
 +            return;
@@ -608,7 +523,7 @@ index 000000000..73d7e3c93
 +            return;
 +        }
 +
-+        final int userId = mTopTaskUserId;
++        final int userId = requestedUserId >= 0 ? requestedUserId : mTopTaskUserId;
 +        final int position = side == SmartSidebarContract.SPLIT_SIDE_LEFT
 +                ? SplitScreenConstants.SPLIT_POSITION_TOP_OR_LEFT
 +                : SplitScreenConstants.SPLIT_POSITION_BOTTOM_OR_RIGHT;
@@ -666,15 +581,6 @@ index 000000000..73d7e3c93
 +    }
 +
 +    private void registerReceivers() {
-+        final IntentFilter fallbackFilter = new IntentFilter(
-+                SmartSidebarContract.ACTION_OPEN_FROM_GESTURE);
-+        try {
-+            mContext.registerReceiver(mFallbackReceiver, fallbackFilter,
-+                    android.Manifest.permission.STATUS_BAR_SERVICE, mMainHandler,
-+                    Context.RECEIVER_EXPORTED);
-+        } catch (Exception e) {
-+            Log.e(TAG, "Unable to register fallback receiver", e);
-+        }
 +        try {
 +            mContext.registerReceiver(mUserSwitchReceiver,
 +                    new IntentFilter(Intent.ACTION_USER_SWITCHED));
@@ -707,22 +613,11 @@ index 000000000..73d7e3c93
 +        });
 +    }
 +
-+    /** Whether the edge long swipe is currently configured to open the sidebar. */
-+    public boolean isSidebarActionSelected() {
-+        final int action = LineageSettings.System.getIntForUser(
-+                mContext.getContentResolver(),
-+                LineageSettings.System.KEY_EDGE_LONG_SWIPE_ACTION,
-+                org.lineageos.internal.util.DeviceKeysConstants.Action.NOTHING.ordinal(),
-+                UserHandle.USER_CURRENT);
-+        return action == org.lineageos.internal.util.DeviceKeysConstants.Action.SIDEBAR.ordinal();
-+    }
-+
 +    @Override
 +    public void dump(PrintWriter pw, String[] args) {
 +        pw.println("SmartSidebarManager:");
 +        pw.println("  enabled=" + isEnabled());
 +        pw.println("  allowedNow=" + isAllowedNow());
-+        pw.println("  sidebarAction=" + isSidebarActionSelected());
 +        pw.println("  bound=" + mBound + " service=" + (mService != null));
 +        pw.println("  foreground=" + mForegroundPackage);
 +        pw.println("  recents=" + new ArrayList<>(mRecentPackages));
@@ -774,4 +669,3 @@ index 000000000..6a6c5ef92
 +}
 -- 
 2.56.0
-
