@@ -78,7 +78,7 @@ index 55f4a191c..e72c9b410 100644
      public static final boolean DEBUG_MISSING_GESTURE = false;
      public static final String DEBUG_MISSING_GESTURE_TAG = "NoBackGesture";
  
-@@ -304,8 +324,58 @@ public class EdgeBackGestureHandler {
+@@ -304,8 +324,62 @@ public class EdgeBackGestureHandler {
      @SystemUiStateFlags
      private long mSysUiFlags;
      private float mLongSwipeWidth;
@@ -94,6 +94,9 @@ index 55f4a191c..e72c9b410 100644
 +    private boolean mSidebarHoldDistanceReached;
 +    /** Furthest inward distance reached when the panel became ready, for reversal cancellation. */
 +    private float mSidebarPeakDx;
++    /** Minimum inward distance to cross before re-arming after a reversal cancel. */
++    private float mSidebarRearmMinDx;
++    private float mSidebarLastInwardDx;
 +    private float mSidebarHoldAnchorX;
 +    private float mSidebarHoldAnchorY;
 +
@@ -109,6 +112,7 @@ index 55f4a191c..e72c9b410 100644
 +        // The pause only arms the trigger: give haptic confirmation and open when the finger is
 +        // lifted so the panel never pops up underneath the finger.
 +        mSidebarHoldFired = true;
++        mSidebarRearmMinDx = 0f;
 +        final float inwardDx = mIsOnLeftEdge
 +                ? (mSidebarHoldAnchorX - mDownPoint.x)
 +                : (mDownPoint.x - mSidebarHoldAnchorX);
@@ -137,17 +141,20 @@ index 55f4a191c..e72c9b410 100644
      // For Tf-Lite model.
      private BackGestureTfClassifierProvider mBackGestureTfClassifierProvider;
      private Map<String, Integer> mVocab;
-@@ -365,6 +435,9 @@ public class EdgeBackGestureHandler {
+@@ -365,6 +439,12 @@ public class EdgeBackGestureHandler {
  
                  @Override
                  public void cancelBack() {
 +                    // The swipe was reversed (or the gesture was cancelled): drop a pending panel
-+                    // open as well so it never appears after the user cancelled back.
-+                    cancelSidebarHold();
++                    // open, while keeping the gesture armed so pushing inward again without lifting
++                    // the finger can re-trigger the side panel.
++                    if (mSidebarHoldFired || mSidebarHoldDistanceReached) {
++                        resetSidebarHoldForRearm(mSidebarLastInwardDx);
++                    }
                      if (mBackAnimation != null) {
                          mBackAnimation.setTriggerBack(false);
                      }
-@@ -635,6 +708,25 @@ public class EdgeBackGestureHandler {
+@@ -635,6 +715,25 @@ public class EdgeBackGestureHandler {
          mContext.getContentResolver().notifyChange(LineageSettings.System.getUriFor(
                  LineageSettings.System.KEY_EDGE_LONG_SWIPE_ACTION), null);
  
@@ -173,7 +180,7 @@ index 55f4a191c..e72c9b410 100644
          // Reduce the default touch slop to ensure that we can intercept the gesture
          // before the app starts to react to it.
          // TODO(b/130352502) Tune this value and extract into a constant
-@@ -935,6 +1027,34 @@ public class EdgeBackGestureHandler {
+@@ -935,6 +1034,46 @@ public class EdgeBackGestureHandler {
          return mIsButtonForcedVisible;
      }
  
@@ -190,6 +197,18 @@ index 55f4a191c..e72c9b410 100644
 +        mSidebarHoldArmed = false;
 +        mSidebarHoldFired = false;
 +        mSidebarHoldDistanceReached = false;
++        mSidebarRearmMinDx = 0f;
++        mSidebarLastInwardDx = 0f;
++        mUiThreadContext.getHandler().removeCallbacks(mSidebarHoldRunnable);
++    }
++
++    private void resetSidebarHoldForRearm(float currentDx) {
++        mSidebarHoldFired = false;
++        mSidebarHoldDistanceReached = false;
++        mSidebarPeakDx = 0f;
++        mSidebarRearmMinDx = Math.max(
++                mSidebarTriggerDistancePx,
++                Math.max(0f, currentDx) + mSidebarReversalSlopPx);
 +        mUiThreadContext.getHandler().removeCallbacks(mSidebarHoldRunnable);
 +    }
 +
@@ -208,7 +227,7 @@ index 55f4a191c..e72c9b410 100644
      private void updateLongSwipeWidth() {
          if (!mIsEnabled) {
              return;
-@@ -1176,6 +1296,7 @@ public class EdgeBackGestureHandler {
+@@ -1176,6 +1315,7 @@ public class EdgeBackGestureHandler {
      private void cancelGesture(MotionEvent ev) {
          // Send action cancel to reset all the touch events
          mAllowGesture = false;
@@ -216,7 +235,7 @@ index 55f4a191c..e72c9b410 100644
          mLogGesture = false;
          mInRejectedExclusion = false;
          MotionEvent cancelEv = MotionEvent.obtain(ev);
-@@ -1250,6 +1371,7 @@ public class EdgeBackGestureHandler {
+@@ -1250,6 +1390,7 @@ public class EdgeBackGestureHandler {
              mMLResults = 0;
              mLogGesture = false;
              mInRejectedExclusion = false;
@@ -224,7 +243,7 @@ index 55f4a191c..e72c9b410 100644
              boolean isWithinInsets = isWithinInsets((int) ev.getX(), (int) ev.getY());
              boolean isBackAllowedCommon = !mDisabledForQuickstep && mIsBackGestureAllowed
                      && !mGestureBlockingActivityRunning.get()
-@@ -1274,6 +1396,20 @@ public class EdgeBackGestureHandler {
+@@ -1274,6 +1415,22 @@ public class EdgeBackGestureHandler {
                      mAllowGesture = mAllowGesture && !isButtonPressFromMouse(ev);
                  }
              }
@@ -236,6 +255,8 @@ index 55f4a191c..e72c9b410 100644
 +                mSidebarHoldFired = false;
 +                mSidebarHoldDistanceReached = false;
 +                mSidebarPeakDx = 0f;
++                mSidebarRearmMinDx = 0f;
++                mSidebarLastInwardDx = 0f;
 +                mSidebarHoldAnchorX = ev.getX();
 +                mSidebarHoldAnchorY = ev.getY();
 +                if (DEBUG_SIDEBAR) Log.d(TAG, "sidebar: armed, left=" + mIsOnLeftEdge
@@ -245,23 +266,24 @@ index 55f4a191c..e72c9b410 100644
              if (mAllowGesture) {
                  if (DesktopExperienceFlags.ENABLE_MULTIDISPLAY_TRACKPAD_BACK_GESTURE.isTrue()) {
                      displayBackGestureHandler.setIsLeftPanel(mIsOnLeftEdge);
-@@ -1309,6 +1445,62 @@ public class EdgeBackGestureHandler {
+@@ -1309,6 +1466,75 @@ public class EdgeBackGestureHandler {
                              ? displayBackGestureHandler.getExcludeRegion() : mExcludeRegion));
          } else if (mAllowGesture || mLogGesture) {
              boolean mLastFrameThresholdCrossed = mThresholdCrossed;
 +            final float inwardDx = mIsOnLeftEdge
 +                    ? (ev.getX() - mDownPoint.x)
 +                    : (mDownPoint.x - ev.getX());
++            mSidebarLastInwardDx = Math.max(0f, inwardDx);
 +            if (mSidebarHoldFired) {
 +                if (action == MotionEvent.ACTION_MOVE) {
 +                    // The panel is pending (haptic feedback already fired). Sliding back towards
 +                    // the edge drops only the pending panel open so the swipe remains a normal
-+                    // back gesture.
-+                    final float dx = Math.max(0f, inwardDx);
++                    // back gesture, while keeping the gesture armed for a re-swipe inward.
++                    final float dx = mSidebarLastInwardDx;
 +                    mSidebarPeakDx = Math.max(mSidebarPeakDx, dx);
 +                    if (mSidebarPeakDx - dx > mSidebarReversalSlopPx) {
-+                        if (DEBUG_SIDEBAR) Log.d(TAG, "sidebar: reversed after hold, cancelled");
-+                        cancelSidebarHold();
++                        if (DEBUG_SIDEBAR) Log.d(TAG, "sidebar: reversed after hold, re-arming");
++                        resetSidebarHoldForRearm(dx);
 +                    }
 +                } else if (action == MotionEvent.ACTION_CANCEL) {
 +                    cancelSidebarHold();
@@ -269,16 +291,28 @@ index 55f4a191c..e72c9b410 100644
 +            } else if (mSidebarHoldArmed) {
 +                if (action == MotionEvent.ACTION_MOVE) {
 +                    if (!mSidebarHoldDistanceReached) {
-+                        // Phase 1: check direction relative to ACTION_DOWN only after exceeding
-+                        // touchSlop so initial thumb arcs or micro-jitter do not cancel early.
++                        // Phase 1: before initial trigger, reject vertical swipes relative to
++                        // ACTION_DOWN after touchSlop; after a reversal cancel, track retraction
++                        // and allow re-triggering once the finger pushes inward again.
++                        final float requiredDx = mSidebarRearmMinDx > 0f
++                                ? mSidebarRearmMinDx
++                                : mSidebarTriggerDistancePx;
++                        if (mSidebarRearmMinDx > mSidebarTriggerDistancePx) {
++                            mSidebarRearmMinDx = Math.max(
++                                    mSidebarTriggerDistancePx,
++                                    Math.min(mSidebarRearmMinDx,
++                                            mSidebarLastInwardDx + mSidebarReversalSlopPx));
++                        }
 +                        final float totalDx = Math.abs(ev.getX() - mDownPoint.x);
 +                        final float totalDy = Math.abs(ev.getY() - mDownPoint.y);
-+                        if (totalDx * totalDx + totalDy * totalDy > mTouchSlop * mTouchSlop
++                        if (mSidebarRearmMinDx == 0f
++                                && totalDx * totalDx + totalDy * totalDy > mTouchSlop * mTouchSlop
 +                                && totalDy > totalDx * SIDEBAR_VERTICAL_RATIO) {
 +                            if (DEBUG_SIDEBAR) Log.d(TAG, "sidebar: vertical swipe, cancelled");
 +                            cancelSidebarHold();
-+                        } else if (inwardDx >= mSidebarTriggerDistancePx) {
++                        } else if (inwardDx >= requiredDx) {
 +                            mSidebarHoldDistanceReached = true;
++                            mSidebarRearmMinDx = 0f;
 +                            mSidebarHoldAnchorX = ev.getX();
 +                            mSidebarHoldAnchorY = ev.getY();
 +                            scheduleSidebarHold();
@@ -308,7 +342,7 @@ index 55f4a191c..e72c9b410 100644
              if (!mThresholdCrossed) {
                  mEndPoint.x = (int) ev.getX();
                  mEndPoint.y = (int) ev.getY();
-@@ -1337,7 +1529,12 @@ public class EdgeBackGestureHandler {
+@@ -1337,7 +1563,12 @@ public class EdgeBackGestureHandler {
                          mDeferSetIsOnLeftEdge = false;
                      }
  
@@ -322,7 +356,7 @@ index 55f4a191c..e72c9b410 100644
                          if (mAllowGesture) {
                              logGesture(SysUiStatsLog.BACK_GESTURE__TYPE__INCOMPLETE_LONG_PRESS);
                              cancelGesture(ev);
-@@ -1381,6 +1578,21 @@ public class EdgeBackGestureHandler {
+@@ -1381,6 +1612,21 @@ public class EdgeBackGestureHandler {
              }
  
              if (mAllowGesture) {
