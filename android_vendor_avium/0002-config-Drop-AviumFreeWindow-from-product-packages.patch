@@ -1,0 +1,28 @@
+From 462c6baf81afaeab913353ddbe2f7f00635e954f Mon Sep 17 00:00:00 2001
+From: wenxiangL521 <wenxiangL521@gmail.com>
+Date: Sun, 6 Dec 2026 22:03:44 +0800
+Subject: [PATCH 2/2] config: Drop AviumFreeWindow from product packages
+
+Stop building the legacy freeform app. The repository pull and the remaining
+com.sunshine.freeform references will be removed later.
+
+Change-Id: I1cb2484e5818555d1f7e3cc012d3b246f91aa205
+---
+ config/packages.mk | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/config/packages.mk b/config/packages.mk
+index e474ef8..bc6e9b2 100644
+--- a/config/packages.mk
++++ b/config/packages.mk
+@@ -45,7 +45,6 @@ PRODUCT_PACKAGES += \
+     BtHelper \
+     Note \
+     DepthWallpaperHelper \
+-    AviumFreeWindow \
+     AviumLyricBarCore \
+     ColumbusService \
+     Starmoment \
+-- 
+2.34.1
+

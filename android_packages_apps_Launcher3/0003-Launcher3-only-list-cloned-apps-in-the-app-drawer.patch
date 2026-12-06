@@ -1,4 +1,4 @@
-From 3a709ff80f1d543a83e16c72a1e33d2806075ff8 Mon Sep 17 00:00:00 2001
+From 646b0aa17e1bb41d46b9683293e80c1d75f5e141 Mon Sep 17 00:00:00 2001
 From: wenxiangL521 <wenxiangL521@gmail.com>
 Date: Mon, 26 Oct 2026 11:55:04 +0800
 Subject: [PATCH 3/4] Launcher3: only list cloned apps in the app drawer
@@ -14,7 +14,7 @@ Change-Id: I7119ee8db54a264b306d9ba4ff3a14bbb612118b
  1 file changed, 43 insertions(+)
 
 diff --git a/src/com/android/launcher3/model/LoaderTask.java b/src/com/android/launcher3/model/LoaderTask.java
-index d2e6dcc2da5..80d88bb1ac2 100644
+index d2e6dcc..80d88bb 100644
 --- a/src/com/android/launcher3/model/LoaderTask.java
 +++ b/src/com/android/launcher3/model/LoaderTask.java
 @@ -46,6 +46,9 @@ import android.net.Uri;
@@ -85,5 +85,5 @@ index d2e6dcc2da5..80d88bb1ac2 100644
                          ApiWrapper.INSTANCE.get(mContext), mPmHelper);
                  if (Flags.enableSupportForArchiving() && app.getApplicationInfo().isArchived) {
 -- 
-2.56.0
+2.34.1
 

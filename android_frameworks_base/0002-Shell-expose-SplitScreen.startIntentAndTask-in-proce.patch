@@ -1,7 +1,7 @@
-From 8e086321ae218e636446f9239f2ca856da21f0aa Mon Sep 17 00:00:00 2001
+From 2432d1979fa4361e1d7258c7847d4bdb9a39e898 Mon Sep 17 00:00:00 2001
 From: wenxiangL521 <wenxiangL521@gmail.com>
 Date: Thu, 22 Oct 2026 01:18:37 +0800
-Subject: [PATCH 2/4] Shell: expose SplitScreen.startIntentAndTask in-process
+Subject: [PATCH 2/5] Shell: expose SplitScreen.startIntentAndTask in-process
 
 Starting an application into split screen from SystemUI needs an intent based
 entry point: the other half of the split is an already running task, while the
@@ -76,5 +76,5 @@ index b53996c6e..dbb1dbac4 100644
          public void registerSplitScreenListener(SplitScreenListener listener, Executor executor) {
              if (mExecutors.containsKey(listener)) return;
 -- 
-2.56.0
+2.34.1
 

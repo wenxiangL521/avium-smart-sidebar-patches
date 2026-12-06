@@ -1,4 +1,4 @@
-From 83bfb67a18e3ef700ed28376e3b0caee19131a44 Mon Sep 17 00:00:00 2001
+From 32be8e7d645bef516c2345451e681a4aff4e2dbb Mon Sep 17 00:00:00 2001
 From: wenxiangL521 <wenxiangL521@gmail.com>
 Date: Fri, 23 Oct 2026 02:48:26 +0800
 Subject: [PATCH 2/4] Launcher3: leave the screen edges to the side panel when
@@ -16,7 +16,7 @@ Change-Id: I1bd9f9b0c2345d6e7f8091a2b3c4d5e6f70819a2
  2 files changed, 11 insertions(+), 1 deletion(-)
 
 diff --git a/src/com/android/launcher3/LauncherRootView.java b/src/com/android/launcher3/LauncherRootView.java
-index b8a0abd9e72..fe8db97644b 100644
+index b8a0abd..fe8db97 100644
 --- a/src/com/android/launcher3/LauncherRootView.java
 +++ b/src/com/android/launcher3/LauncherRootView.java
 @@ -129,7 +129,11 @@ public class LauncherRootView extends InsettableFrameLayout {
@@ -33,7 +33,7 @@ index b8a0abd9e72..fe8db97644b 100644
                  : Collections.emptyList());
      }
 diff --git a/src/org/avium/launcher/EdgeSwipeController.java b/src/org/avium/launcher/EdgeSwipeController.java
-index 1249d2c6196..199d1b77719 100644
+index 1249d2c..199d1b7 100644
 --- a/src/org/avium/launcher/EdgeSwipeController.java
 +++ b/src/org/avium/launcher/EdgeSwipeController.java
 @@ -74,6 +74,12 @@ public class EdgeSwipeController implements TouchController {
@@ -50,5 +50,5 @@ index 1249d2c6196..199d1b77719 100644
          int width = dragLayer.getWidth();
          if (height == 0 || width == 0) return;
 -- 
-2.56.0
+2.34.1
 

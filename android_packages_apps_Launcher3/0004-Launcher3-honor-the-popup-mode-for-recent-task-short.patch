@@ -1,4 +1,4 @@
-From b66ed9ef3ed1facc230e1f9356575decf001abcf Mon Sep 17 00:00:00 2001
+From 0d2d1ec8121218cf4c5091e73a50b6a8bb5569df Mon Sep 17 00:00:00 2001
 From: wenxiangL521 <wenxiangL521@gmail.com>
 Date: Sat, 31 Oct 2026 21:50:29 +0800
 Subject: [PATCH 4/4] Launcher3: honor the popup mode for recent task shortcuts
@@ -27,7 +27,7 @@ Change-Id: Iafa65809d46babb6f02282650231d0f2752b1bd6
  1 file changed, 53 insertions(+), 8 deletions(-)
 
 diff --git a/quickstep/src/com/android/quickstep/TaskShortcutFactory.java b/quickstep/src/com/android/quickstep/TaskShortcutFactory.java
-index 39eb3844360..4a4ab73e0d7 100644
+index 39eb384..4a4ab73 100644
 --- a/quickstep/src/com/android/quickstep/TaskShortcutFactory.java
 +++ b/quickstep/src/com/android/quickstep/TaskShortcutFactory.java
 @@ -17,6 +17,7 @@
@@ -135,5 +135,5 @@ index 39eb3844360..4a4ab73e0d7 100644
                      .withItemInfo(mTaskContainer.getItemInfo())
                      .log(LAUNCHER_SYSTEM_SHORTCUT_FREE_FORM_TAP);
 -- 
-2.56.0
+2.34.1
 

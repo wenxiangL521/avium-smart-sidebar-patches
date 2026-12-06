@@ -1,7 +1,7 @@
-From a18a13bf3fe1be0d610c36d2942527edd6afc0d7 Mon Sep 17 00:00:00 2001
+From 3ac38a3bb1b5769d467acb83d8847f45d721a61e Mon Sep 17 00:00:00 2001
 From: wenxiangL521 <wenxiangL521@gmail.com>
 Date: Thu, 22 Oct 2026 01:18:43 +0800
-Subject: [PATCH] config: ship AviumSmartSidebar
+Subject: [PATCH 1/2] config: ship AviumSmartSidebar
 
 Include the side panel in the product packages so that every Avium build
 installs it as a privileged system application, next to the other Avium
@@ -13,17 +13,17 @@ Change-Id: I2556fabe0e79d8938a6b22cd88fc9ecc1971f2d7
  1 file changed, 1 insertion(+)
 
 diff --git a/config/packages.mk b/config/packages.mk
-index 1d64fe7..9411ab7 100644
+index 071fd89..e474ef8 100644
 --- a/config/packages.mk
 +++ b/config/packages.mk
-@@ -40,6 +40,7 @@ PRODUCT_PACKAGES += \
-     AviumSetup \
+@@ -41,6 +41,7 @@ PRODUCT_PACKAGES += \
      AviumLockscreenEdit \
      AviumSystemUIEX \
+     AviumPermission \
 +    AviumSmartSidebar \
      BtHelper \
      Note \
      DepthWallpaperHelper \
 -- 
-2.56.0
+2.34.1
 

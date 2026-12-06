@@ -1,0 +1,800 @@
+From df19f922585f73d6ddcd62ee9a5f6d8a7099db43 Mon Sep 17 00:00:00 2001
+From: wenxiangL521 <wenxiangL521@gmail.com>
+Date: Sun, 6 Dec 2026 21:51:07 +0800
+Subject: [PATCH 5/5] SystemUI: Add Avium orb morph, 3-button visual edge
+ swipe, and long-swipe conflict guard
+
+- Morph the edge back chevron into a DayNight-adaptive monochrome AviumUI concentric orb with spring pop when smart sidebar hold triggers, reversing cleanly on cancel
+- Keep edge InputMonitor active in 3-button navigation strictly when Smart Sidebar is enabled at ACTION_DOWN, rendering visual-only swipe and orb feedback without triggering system back or hiding the Back key, while excluding visible navigation bar insets
+- Suppress smart sidebar hold for the active gesture once LineageOS edge long-swipe triggers
+
+Change-Id: Ie6a2bda0e95056826efdda4433a5d0d97bd45994
+---
+ .../plugins/NavigationEdgeBackPlugin.java     |  12 +
+ .../navigationbar/gestural/BackPanel.kt       | 151 ++++++++++--
+ .../gestural/BackPanelController.kt           |  76 +++++++
+ .../gestural/DisplayBackGestureHandler.kt     |   9 +
+ .../gestural/EdgeBackGestureHandler.java      | 215 +++++++++++++++++-
+ 5 files changed, 431 insertions(+), 32 deletions(-)
+
+diff --git a/packages/SystemUI/plugin/src/com/android/systemui/plugins/NavigationEdgeBackPlugin.java b/packages/SystemUI/plugin/src/com/android/systemui/plugins/NavigationEdgeBackPlugin.java
+index 0504404c3..0f04d9c4b 100644
+--- a/packages/SystemUI/plugin/src/com/android/systemui/plugins/NavigationEdgeBackPlugin.java
++++ b/packages/SystemUI/plugin/src/com/android/systemui/plugins/NavigationEdgeBackPlugin.java
+@@ -45,6 +45,18 @@ public interface NavigationEdgeBackPlugin extends Plugin {
+     /** Specifies if the long swipe should be enabled or not. */
+     default void setLongSwipeEnabled(boolean enabled) {}
+ 
++    /**
++     * Morphs the back indicator into the monochrome Avium orb when the smart-sidebar hold is ready
++     * (or smoothly reverts it back to the arrow when cancelled).
++     */
++    default void setSidebarHoldReady(boolean ready) {}
++
++    /**
++     * Pops a standalone monochrome Avium orb pill at the given edge Y position for passive
++     * three-button navigation mode when the sidebar hold completes.
++     */
++    default void showSidebarOrbAt(boolean isLeftPanel, float touchY) {}
++
+     /** Sets the base LayoutParams for the UI. */
+     void setLayoutParams(WindowManager.LayoutParams layoutParams);
+ 
+diff --git a/packages/SystemUI/src/com/android/systemui/navigationbar/gestural/BackPanel.kt b/packages/SystemUI/src/com/android/systemui/navigationbar/gestural/BackPanel.kt
+index 76f7b994e..a0748480d 100644
+--- a/packages/SystemUI/src/com/android/systemui/navigationbar/gestural/BackPanel.kt
++++ b/packages/SystemUI/src/com/android/systemui/navigationbar/gestural/BackPanel.kt
+@@ -5,7 +5,10 @@ import android.content.res.Configuration
+ import android.graphics.Canvas
+ import android.graphics.Paint
+ import android.graphics.Path
++import android.graphics.Color
++import android.graphics.RadialGradient
+ import android.graphics.RectF
++import android.graphics.Shader
+ import android.util.MathUtils.min
+ import android.view.View
+ import androidx.dynamicanimation.animation.FloatPropertyCompat
+@@ -31,6 +34,17 @@ class BackPanel(context: Context, private val latencyTracker: LatencyTracker) :
+     private val arrowPath = Path()
+     private val arrowPaint = Paint()
+ 
++    // Monochrome AviumUI concentric orb (outer ring + luminous inner sphere) for sidebar hold
++    private val sidebarOrbOuterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++        style = Paint.Style.FILL
++    }
++    private val sidebarOrbInnerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++        style = Paint.Style.FILL
++    }
++    private var cachedOrbRadius = -1f
++    private var cachedOrbFgColor = 0
++    private var cachedOrbBgColor = 0
++
+     // Arrow background color and shape
+     private var arrowBackgroundRect = RectF()
+     private var arrowBackgroundPaint = Paint()
+@@ -123,6 +137,17 @@ class BackPanel(context: Context, private val latencyTracker: LatencyTracker) :
+ 
+     var triggerLongSwipe = false
+ 
++    /** 0f = standard back arrow, 1f = monochrome AviumUI concentric orb (sidebar hold ready). */
++    val sidebarOrbProgress =
++        AnimatedFloat(
++            name = "sidebarOrbProgress",
++            minimumVisibleChange = 0.01f,
++            minimumValue = 0f,
++            maximumValue = 1f,
++        ).apply {
++            spring = SpringForce().setStiffness(380f).setDampingRatio(0.74f)
++        }
++
+     private val allAnimatedFloat =
+         setOf(
+             arrowLength,
+@@ -135,6 +160,7 @@ class BackPanel(context: Context, private val latencyTracker: LatencyTracker) :
+             horizontalTranslation,
+             arrowAlpha,
+             backgroundAlpha,
++            sidebarOrbProgress,
+         )
+ 
+     /**
+@@ -387,10 +413,20 @@ class BackPanel(context: Context, private val latencyTracker: LatencyTracker) :
+         )
+     }
+ 
++    fun setSidebarOrbProgress(target: Float, animate: Boolean = true) {
++        if (animate) {
++            sidebarOrbProgress.updateRestingPosition(target, true)
++        } else {
++            sidebarOrbProgress.updateRestingPosition(target, false)
++            sidebarOrbProgress.snapTo(target)
++        }
++    }
++
+     fun resetStretch() {
+         backgroundAlpha.snapTo(1f)
+         verticalTranslation.snapTo(0f)
+         scale.snapTo(1f)
++        sidebarOrbProgress.snapTo(0f)
+ 
+         horizontalTranslation.snapToRestingPosition()
+         arrowLength.snapToRestingPosition()
+@@ -492,32 +528,48 @@ class BackPanel(context: Context, private val latencyTracker: LatencyTracker) :
+             arrowBackgroundPaint.apply { alpha = (255 * backgroundAlpha.pos).toInt() },
+         )
+ 
+-        val dx = arrowLength.pos
+-        val dy = arrowHeight.pos
+-
+-        // How far the arrow bounding box should be from the edge of the screen. Measured from
+-        // either the tip or the back of the arrow, whichever is closer
+-        val arrowOffset = (backgroundWidth - dx) / 2
+-        canvas.translate(
+-            /* dx= */ arrowOffset,
+-            /* dy= */ 0f, /* pass 0 for the y position since the canvas was already translated */
+-        )
+-
+-        val arrowPointsAwayFromEdge = !arrowsPointLeft.xor(isLeftPanel)
+-        if (arrowPointsAwayFromEdge) {
+-            canvas.apply {
+-                scale(-1f, 1f, 0f, 0f)
+-                translate(-dx, 0f)
++        val orbP = sidebarOrbProgress.pos.coerceIn(0f, 1f)
++
++        // Draw the back arrow while morphing out (0.0 -> 0.55)
++        if (orbP < 0.60f) {
++            val arrowFade = (1f - orbP / 0.55f).coerceIn(0f, 1f)
++            val arrowScale = 1f - 0.45f * (1f - arrowFade)
++            val dx = arrowLength.pos
++            val dy = arrowHeight.pos
++            val arrowOffset = (backgroundWidth - dx) / 2
++            canvas.save()
++            canvas.translate(/* dx= */ arrowOffset, /* dy= */ 0f)
++            val arrowPointsAwayFromEdge = !arrowsPointLeft.xor(isLeftPanel)
++            if (arrowPointsAwayFromEdge) {
++                canvas.scale(-1f, 1f, 0f, 0f)
++                canvas.translate(-dx, 0f)
+             }
++            if (arrowScale < 0.999f) {
++                canvas.scale(arrowScale, arrowScale, dx / 2f, 0f)
++            }
++            val arrowPath = calculateArrowPath(dx = dx, dy = dy)
++            val effectiveArrowAlpha =
++                (255 * min(arrowAlpha.pos, backgroundAlpha.pos) * arrowFade)
++                    .toInt()
++                    .coerceIn(0, 255)
++            val arrowPaint = arrowPaint.apply { alpha = effectiveArrowAlpha }
++            if (isLeftPanel) {
++                canvas.scale(-1f, 1f, dx / 2f, dy / 2f)
++            }
++            canvas.drawPath(arrowPath, arrowPaint)
++            canvas.restore()
+         }
+ 
+-        val arrowPath = calculateArrowPath(dx = dx, dy = dy)
+-        val arrowPaint =
+-            arrowPaint.apply { alpha = (255 * min(arrowAlpha.pos, backgroundAlpha.pos)).toInt() }
+-        if (isLeftPanel) {
+-            canvas.scale(-1f, 1f, dx / 2f, dy / 2f)
++        // Draw the monochrome AviumUI concentric orb while morphing in (0.18 -> 1.0)
++        if (orbP > 0.18f) {
++            drawMonochromeAviumOrb(
++                canvas = canvas,
++                cx = backgroundWidth / 2f,
++                cy = 0f,
++                pillMinDim = min(backgroundWidth, backgroundHeight.pos),
++                orbProgress = orbP,
++            )
+         }
+-        canvas.drawPath(arrowPath, arrowPaint)
+         canvas.restore()
+ 
+         if (trackingBackArrowLatency) {
+@@ -533,6 +585,61 @@ class BackPanel(context: Context, private val latencyTracker: LatencyTracker) :
+         trackingBackArrowLatency = true
+     }
+ 
++    private fun drawMonochromeAviumOrb(
++        canvas: Canvas,
++        cx: Float,
++        cy: Float,
++        pillMinDim: Float,
++        orbProgress: Float,
++    ) {
++        val reveal = ((orbProgress - 0.18f) / 0.82f).coerceIn(0f, 1f)
++        val orbScale = 0.35f + 0.65f * reveal
++        val outerR = (pillMinDim * 0.27f).coerceAtLeast(1f) * orbScale
++        val innerR = outerR * 0.74f
++        val orbAlpha = (255 * backgroundAlpha.pos * reveal).toInt().coerceIn(0, 255)
++        if (orbAlpha <= 0 || innerR < 0.5f) return
++
++        val fgRgb = arrowPaint.color and 0x00FFFFFF
++        val bgRgb = arrowBackgroundPaint.color and 0x00FFFFFF
++        if (
++            cachedOrbRadius != innerR ||
++                cachedOrbFgColor != fgRgb ||
++                cachedOrbBgColor != bgRgb
++        ) {
++            cachedOrbRadius = innerR
++            cachedOrbFgColor = fgRgb
++            cachedOrbBgColor = bgRgb
++            val highlight = blendRgb(bgRgb, fgRgb, 0.14f) or (0xFF shl 24)
++            val midtone = blendRgb(bgRgb, fgRgb, 0.32f) or (0xFF shl 24)
++            val shadow = blendRgb(bgRgb, fgRgb, 0.54f) or (0xFF shl 24)
++            sidebarOrbInnerPaint.shader =
++                RadialGradient(
++                    innerR * 0.22f,
++                    -innerR * 0.22f,
++                    innerR * 1.35f,
++                    intArrayOf(highlight, midtone, shadow),
++                    floatArrayOf(0f, 0.62f, 1f),
++                    Shader.TileMode.CLAMP,
++                )
++        }
++
++        canvas.save()
++        canvas.translate(cx, cy)
++        sidebarOrbOuterPaint.color = fgRgb or ((orbAlpha * 235 / 255) shl 24)
++        canvas.drawCircle(0f, 0f, outerR, sidebarOrbOuterPaint)
++        sidebarOrbInnerPaint.alpha = orbAlpha
++        canvas.drawCircle(0f, 0f, innerR, sidebarOrbInnerPaint)
++        canvas.restore()
++    }
++
++    private fun blendRgb(a: Int, b: Int, ratio: Float): Int {
++        val inv = 1f - ratio
++        val r = (Color.red(a) * inv + Color.red(b) * ratio).toInt().coerceIn(0, 255)
++        val g = (Color.green(a) * inv + Color.green(b) * ratio).toInt().coerceIn(0, 255)
++        val bl = (Color.blue(a) * inv + Color.blue(b) * ratio).toInt().coerceIn(0, 255)
++        return (r shl 16) or (g shl 8) or bl
++    }
++
+     private fun RectF.toPathWithRoundCorners(
+         topLeft: Float = 0f,
+         topRight: Float = 0f,
+diff --git a/packages/SystemUI/src/com/android/systemui/navigationbar/gestural/BackPanelController.kt b/packages/SystemUI/src/com/android/systemui/navigationbar/gestural/BackPanelController.kt
+index 642f43546..908c43af6 100644
+--- a/packages/SystemUI/src/com/android/systemui/navigationbar/gestural/BackPanelController.kt
++++ b/packages/SystemUI/src/com/android/systemui/navigationbar/gestural/BackPanelController.kt
+@@ -74,6 +74,7 @@ private const val MIN_DURATION_INACTIVE_TO_ACTIVE_CONSIDERED_AS_FLING = 400L
+ private const val POP_ON_FLING_DELAY = 60L
+ private const val POP_ON_FLING_VELOCITY = 2f
+ private const val POP_ON_COMMITTED_VELOCITY = 3f
++private const val POP_ON_SIDEBAR_ORB_VELOCITY = 2.2f
+ private const val POP_ON_ENTRY_TO_ACTIVE_VELOCITY = 4.5f
+ private const val POP_ON_INACTIVE_TO_ACTIVE_VELOCITY = 4.7f
+ private const val POP_ON_INACTIVE_VELOCITY = -1.5f
+@@ -161,6 +162,7 @@ constructor(
+ 
+     private var longSwipeThreshold = 0f
+     private var triggerLongSwipe = false
++    private var sidebarOrbOnly = false
+     private var isLongSwipeEnabled = false
+ 
+     internal enum class GestureState {
+@@ -225,6 +227,12 @@ constructor(
+             updateArrowState(GestureState.GONE)
+         }
+ 
++    private val onEndHideSidebarOrbListener =
++        DelayedOnAnimationEndListener(mainHandler, runnableDelay = 0L) {
++            cancelFailsafe()
++            updateArrowState(GestureState.GONE, force = true)
++        }
++
+     private val onAlphaEndSetGoneStateListener =
+         DelayedOnAnimationEndListener(mainHandler, 0L) {
+             updateRestingArrowDimens()
+@@ -285,7 +293,9 @@ constructor(
+                 // reset animation properties
+                 startIsLeft = mView.isLeftPanel
+                 hasPassedDragSlop = false
++                sidebarOrbOnly = false
+                 mView.resetStretch()
++                mView.setSidebarOrbProgress(0f, animate = false)
+                 mView.triggerLongSwipe = false
+             }
+             MotionEvent.ACTION_MOVE -> {
+@@ -663,6 +673,70 @@ constructor(
+         setTriggerLongSwipe(isLongSwipeEnabled && triggerLongSwipe)
+     }
+ 
++    override fun setSidebarHoldReady(ready: Boolean) {
++        if (ready) {
++            if (currentState != GestureState.GONE || sidebarOrbOnly) {
++                mView.setSidebarOrbProgress(1f, animate = true)
++                mView.popScale(POP_ON_SIDEBAR_ORB_VELOCITY)
++            } else {
++                showSidebarOrbAt(mView.isLeftPanel, startY)
++            }
++        } else if (sidebarOrbOnly) {
++            dismissSidebarOrb()
++        } else {
++            mView.setSidebarOrbProgress(0f, animate = true)
++        }
++    }
++
++    override fun showSidebarOrbAt(isLeftPanel: Boolean, touchY: Float) {
++        cancelAllPendingAnimations()
++        sidebarOrbOnly = true
++        setIsLeftPanel(isLeftPanel)
++        updateYStartPosition(touchY)
++        try {
++            windowManager.updateViewLayout(mView, layoutParams)
++        } catch (e: IllegalArgumentException) {
++            return
++        }
++        mView.setSpring(
++            scale = params.activeIndicator.scaleSpring,
++            horizontalTranslation = params.activeIndicator.horizontalTranslationSpring,
++            backgroundAlpha = params.entryIndicator.backgroundDimens.alphaSpring,
++            backgroundWidth = params.activeIndicator.backgroundDimens.widthSpring,
++            backgroundHeight = params.activeIndicator.backgroundDimens.heightSpring,
++            backgroundEdgeCornerRadius =
++                params.activeIndicator.backgroundDimens.edgeCornerRadiusSpring,
++            backgroundFarCornerRadius =
++                params.activeIndicator.backgroundDimens.farCornerRadiusSpring,
++        )
++        mView.setRestingDimens(params.entryIndicator, animate = false)
++        mView.resetStretch()
++        mView.backgroundAlpha.snapTo(0f)
++        mView.scale.snapTo(0.65f)
++        mView.setSidebarOrbProgress(1f, animate = false)
++        mView.isVisible = true
++        mView.setRestingDimens(params.activeIndicator, animate = true)
++        mView.backgroundAlpha.updateRestingPosition(1f, true)
++        mView.popOffEdge(POP_ON_ENTRY_TO_ACTIVE_VELOCITY)
++    }
++
++    private fun dismissSidebarOrb() {
++        sidebarOrbOnly = false
++        cancelAllPendingAnimations()
++        if (!mView.isVisible) {
++            mView.setSidebarOrbProgress(0f, animate = false)
++            return
++        }
++        mView.setSpring(
++            backgroundAlpha = params.cancelledIndicator.backgroundDimens.alphaSpring
++        )
++        mView.setRestingDimens(params.cancelledIndicator, animate = true)
++        mView.backgroundAlpha.updateRestingPosition(0f, true)
++        if (!mView.addAnimationEndListener(mView.backgroundAlpha, onEndHideSidebarOrbListener)) {
++            scheduleFailsafe()
++        }
++    }
++
+     private fun setTriggerLongSwipe(enabled: Boolean) {
+         if (triggerLongSwipe != enabled) {
+             triggerLongSwipe = enabled
+@@ -934,6 +1008,8 @@ constructor(
+             // Transitioning to GONE never animates since the arrow is (presumably) already off the
+             // screen
+             GestureState.GONE -> {
++                sidebarOrbOnly = false
++                mView.setSidebarOrbProgress(0f, animate = false)
+                 updateRestingArrowDimens()
+                 mView.isVisible = false
+             }
+diff --git a/packages/SystemUI/src/com/android/systemui/navigationbar/gestural/DisplayBackGestureHandler.kt b/packages/SystemUI/src/com/android/systemui/navigationbar/gestural/DisplayBackGestureHandler.kt
+index 42494e545..2c9c88d92 100644
+--- a/packages/SystemUI/src/com/android/systemui/navigationbar/gestural/DisplayBackGestureHandler.kt
++++ b/packages/SystemUI/src/com/android/systemui/navigationbar/gestural/DisplayBackGestureHandler.kt
+@@ -50,6 +50,10 @@ interface DisplayBackGestureHandler {
+ 
+     fun setLongSwipeEnabled(enabled: Boolean)
+ 
++    fun setSidebarHoldReady(ready: Boolean)
++
++    fun showSidebarOrbAt(isLeft: Boolean, touchY: Float)
++
+     fun setBatchingEnabled(enabled: Boolean)
+ 
+     fun pilferPointers()
+@@ -138,6 +142,11 @@ constructor(
+ 
+     override fun setLongSwipeEnabled(enabled: Boolean) = edgeBackPlugin.setLongSwipeEnabled(enabled)
+ 
++    override fun setSidebarHoldReady(ready: Boolean) = edgeBackPlugin.setSidebarHoldReady(ready)
++
++    override fun showSidebarOrbAt(isLeft: Boolean, touchY: Float) =
++        edgeBackPlugin.showSidebarOrbAt(isLeft, touchY)
++
+     override fun setBatchingEnabled(enabled: Boolean) =
+         inputEventReceiver.setBatchingEnabled(enabled)
+ 
+diff --git a/packages/SystemUI/src/com/android/systemui/navigationbar/gestural/EdgeBackGestureHandler.java b/packages/SystemUI/src/com/android/systemui/navigationbar/gestural/EdgeBackGestureHandler.java
+index 27a7e53be..4322d10ce 100644
+--- a/packages/SystemUI/src/com/android/systemui/navigationbar/gestural/EdgeBackGestureHandler.java
++++ b/packages/SystemUI/src/com/android/systemui/navigationbar/gestural/EdgeBackGestureHandler.java
+@@ -169,6 +169,8 @@ public class EdgeBackGestureHandler {
+     private static final float SIDEBAR_VERTICAL_RATIO = 1.25f;
+     /** Retracting closer than this fraction of the trigger distance resets the hold timer. */
+     private static final float SIDEBAR_HOLD_RETRACT_RATIO = 0.6f;
++    /** Minimum edge hotzone width (in dp) for passive sidebar trigger in three-button nav mode. */
++    private static final float SIDEBAR_THREE_BUTTON_EDGE_DP = 24f;
+ 
+     private static final boolean DEBUG_SIDEBAR = Log.isLoggable(TAG, Log.DEBUG);
+ 
+@@ -328,12 +330,18 @@ public class EdgeBackGestureHandler {
+     private int mSidebarTriggerDistancePx = 88;
+     private float mSidebarHoldSlopSqPx = 64f;
+     private float mSidebarReversalSlopPx = 66f;
++    private int mSidebarMinEdgeWidthPx = 66;
+     private SmartSidebarManager mSmartSidebarManager;
+ 
+     /** Short swipe + pause trigger: armed on ACTION_DOWN when the panel is allowed on this edge. */
+     private boolean mSidebarHoldArmed;
+     private boolean mSidebarHoldFired;
+     private boolean mSidebarHoldDistanceReached;
++    /** Passive edge-swipe + hold session active in three-button navigation mode (visual pill only, no back action). */
++    private boolean mSidebarOnlyGesture;
++    /** Set once LineageOS edge long-swipe activates so the sidebar cannot trigger in the same gesture. */
++    private boolean mSidebarBlockedByLongSwipe;
++    private int mSidebarDownDisplayId;
+     /** Furthest inward distance reached when the panel became ready, for reversal cancellation. */
+     private float mSidebarPeakDx;
+     /** Minimum inward distance to cross before re-arming after a reversal cancel. */
+@@ -343,7 +351,8 @@ public class EdgeBackGestureHandler {
+     private float mSidebarHoldAnchorY;
+ 
+     private final Runnable mSidebarHoldRunnable = () -> {
+-        if (!mSidebarHoldArmed || mSidebarHoldFired || !mAllowGesture) {
++        if (!mSidebarHoldArmed || mSidebarHoldFired || mSidebarBlockedByLongSwipe
++                || (!mAllowGesture && !mSidebarOnlyGesture)) {
+             return;
+         }
+         if (mSmartSidebarManager == null
+@@ -359,7 +368,15 @@ public class EdgeBackGestureHandler {
+                 ? (mSidebarHoldAnchorX - mDownPoint.x)
+                 : (mDownPoint.x - mSidebarHoldAnchorX);
+         mSidebarPeakDx = Math.max(0f, inwardDx);
+-        if (DEBUG_SIDEBAR) Log.d(TAG, "sidebar: hold ready");
++        if (mSidebarOnlyGesture) {
++            // In three-button passive mode, delay pilfering until the hold completes so normal
++            // edge swipes (app drawers, horizontal pagers) pass through untouched.
++            pilferPointers(mSidebarDownDisplayId);
++        }
++        notifySidebarHoldReady(true);
++        if (DEBUG_SIDEBAR) {
++            Log.d(TAG, "sidebar: hold ready, sidebarOnly=" + mSidebarOnlyGesture);
++        }
+         vibrateSidebarHold();
+     };
+ 
+@@ -409,8 +426,16 @@ public class EdgeBackGestureHandler {
+ 
+     private final NavigationEdgeBackPlugin.BackCallback mBackCallback =
+             new NavigationEdgeBackPlugin.BackCallback() {
++                private boolean isThreeButtonVisualOnly() {
++                    return mSidebarOnlyGesture
++                            || (mUsingThreeButtonNav && !mIsTrackpadThreeFingerSwipe);
++                }
++
+                 @Override
+                 public void triggerBack(boolean isLongPress) {
++                    if (isThreeButtonVisualOnly()) {
++                        return;
++                    }
+                     // Notify FalsingManager that an intentional gesture has occurred.
+                     mFalsingManager.isFalseTouch(BACK_GESTURE);
+                     // Only inject back keycodes when ahead-of-time back dispatching is disabled.
+@@ -445,6 +470,9 @@ public class EdgeBackGestureHandler {
+                     if (mSidebarHoldFired || mSidebarHoldDistanceReached) {
+                         resetSidebarHoldForRearm(mSidebarLastInwardDx);
+                     }
++                    if (isThreeButtonVisualOnly()) {
++                        return;
++                    }
+                     if (mBackAnimation != null) {
+                         mBackAnimation.setTriggerBack(false);
+                     }
+@@ -453,6 +481,9 @@ public class EdgeBackGestureHandler {
+ 
+                 @Override
+                 public void setTriggerBack(boolean triggerBack) {
++                    if (isThreeButtonVisualOnly()) {
++                        return;
++                    }
+                     if (mBackAnimation != null) {
+                         mBackAnimation.setTriggerBack(triggerBack);
+                     }
+@@ -460,6 +491,13 @@ public class EdgeBackGestureHandler {
+ 
+                 @Override
+                 public void setTriggerLongSwipe(boolean triggerLongSwipe) {
++                    if (isThreeButtonVisualOnly()) {
++                        return;
++                    }
++                    if (triggerLongSwipe) {
++                        mSidebarBlockedByLongSwipe = true;
++                        cancelSidebarHold();
++                    }
+                     if (mBackAnimation != null) {
+                         mBackAnimation.setTriggerLongSwipe(triggerLongSwipe);
+                     }
+@@ -809,6 +847,7 @@ public class EdgeBackGestureHandler {
+             mInGestureNavMode = QuickStepContract.isGesturalMode(mode);
+             updateIsEnabled();
+             updateCurrentUserResources();
++            updateLongSwipeWidth();
+         } finally {
+             Trace.endSection();
+         }
+@@ -908,7 +947,9 @@ public class EdgeBackGestureHandler {
+ 
+             mIsGestureHandlingEnabled = mInGestureNavMode || (mUsingThreeButtonNav
+                     && !mTrackpadsConnected.isEmpty());
+-            boolean isEnabled = mIsAttached && mIsGestureHandlingEnabled;
++            final boolean sidebarOnlyMonitoring = mUsingThreeButtonNav
++                    && !mIsGestureHandlingEnabled && mSmartSidebarManager != null;
++            boolean isEnabled = mIsAttached && (mIsGestureHandlingEnabled || sidebarOnlyMonitoring);
+             if (isEnabled == mIsEnabled) {
+                 return;
+             }
+@@ -1027,7 +1068,7 @@ public class EdgeBackGestureHandler {
+     }
+ 
+     public boolean isHandlingGestures() {
+-        return mIsEnabled && mIsBackGestureAllowed;
++        return mIsEnabled && mIsBackGestureAllowed && mIsGestureHandlingEnabled;
+     }
+ 
+     public boolean isButtonForcedVisible() {
+@@ -1044,12 +1085,17 @@ public class EdgeBackGestureHandler {
+     }
+ 
+     private void cancelSidebarHold() {
++        final boolean wasActive = mSidebarHoldFired || mSidebarOnlyGesture;
+         mSidebarHoldArmed = false;
+         mSidebarHoldFired = false;
+         mSidebarHoldDistanceReached = false;
++        mSidebarOnlyGesture = false;
+         mSidebarRearmMinDx = 0f;
+         mSidebarLastInwardDx = 0f;
+         mUiThreadContext.getHandler().removeCallbacks(mSidebarHoldRunnable);
++        if (wasActive) {
++            notifySidebarHoldReady(false);
++        }
+     }
+ 
+     private void resetSidebarHoldForRearm(float currentDx) {
+@@ -1060,6 +1106,50 @@ public class EdgeBackGestureHandler {
+                 mSidebarTriggerDistancePx,
+                 Math.max(0f, currentDx) + mSidebarReversalSlopPx);
+         mUiThreadContext.getHandler().removeCallbacks(mSidebarHoldRunnable);
++        notifySidebarHoldReady(false);
++    }
++
++    private void notifySidebarHoldReady(boolean ready) {
++        if (DesktopExperienceFlags.ENABLE_MULTIDISPLAY_TRACKPAD_BACK_GESTURE.isTrue()) {
++            final DisplayBackGestureHandler handler =
++                    mDisplayBackGestureHandlers.get(mSidebarDownDisplayId);
++            if (handler != null) {
++                handler.setSidebarHoldReady(ready);
++            }
++        } else if (mEdgeBackPlugin != null) {
++            mEdgeBackPlugin.setSidebarHoldReady(ready);
++        }
++    }
++
++    private void showSidebarOrbIndicator(boolean isLeft, float touchY) {
++        if (DesktopExperienceFlags.ENABLE_MULTIDISPLAY_TRACKPAD_BACK_GESTURE.isTrue()) {
++            final DisplayBackGestureHandler handler =
++                    mDisplayBackGestureHandlers.get(mSidebarDownDisplayId);
++            if (handler != null) {
++                handler.showSidebarOrbAt(isLeft, touchY);
++            }
++        } else if (mEdgeBackPlugin != null) {
++            mEdgeBackPlugin.showSidebarOrbAt(isLeft, touchY);
++        }
++    }
++
++    private void dispatchToVisualPlugin(MotionEvent ev) {
++        if (DesktopExperienceFlags.ENABLE_MULTIDISPLAY_TRACKPAD_BACK_GESTURE.isTrue()) {
++            final DisplayBackGestureHandler handler =
++                    mDisplayBackGestureHandlers.get(ev.getDisplayId());
++            if (handler != null) {
++                handler.onMotionEvent(ev);
++            }
++        } else if (mEdgeBackPlugin != null) {
++            mEdgeBackPlugin.onMotionEvent(ev);
++        }
++    }
++
++    private void cancelSidebarOnlyVisual(MotionEvent ev) {
++        final MotionEvent cancelEv = MotionEvent.obtain(ev);
++        cancelEv.setAction(MotionEvent.ACTION_CANCEL);
++        dispatchToVisualPlugin(cancelEv);
++        cancelEv.recycle();
+     }
+ 
+     private void updateSmartSidebarHoldDelay() {
+@@ -1072,20 +1162,22 @@ public class EdgeBackGestureHandler {
+         final float holdSlopPx = SIDEBAR_HOLD_SLOP_DP * density;
+         mSidebarHoldSlopSqPx = holdSlopPx * holdSlopPx;
+         mSidebarReversalSlopPx = SIDEBAR_REVERSAL_SLOP_DP * density;
++        mSidebarMinEdgeWidthPx = Math.max(1, (int) (SIDEBAR_THREE_BUTTON_EDGE_DP * density));
+     }
+ 
+     private void updateLongSwipeWidth() {
+         if (!mIsEnabled) {
+             return;
+         }
++        final boolean allowLongSwipe = mIsLongSwipeEnabled && !mUsingThreeButtonNav;
+ 
+         if (DesktopExperienceFlags.ENABLE_MULTIDISPLAY_TRACKPAD_BACK_GESTURE.isTrue()) {
+             for (DisplayBackGestureHandler displayBackGestureHandler :
+                     mDisplayBackGestureHandlers.values()) {
+-                displayBackGestureHandler.setLongSwipeEnabled(mIsLongSwipeEnabled);
++                displayBackGestureHandler.setLongSwipeEnabled(allowLongSwipe);
+             }
+         } else if (mEdgeBackPlugin != null) {
+-            mEdgeBackPlugin.setLongSwipeEnabled(mIsLongSwipeEnabled);
++            mEdgeBackPlugin.setLongSwipeEnabled(allowLongSwipe);
+         }
+     }
+ 
+@@ -1312,6 +1404,48 @@ public class EdgeBackGestureHandler {
+         return withinRange;
+     }
+ 
++    /**
++     * Checks whether a touch-down in three-button navigation mode is eligible for a passive edge
++     * swipe + hold sidebar gesture, avoiding the visible three-button navigation bar (bottom in
++     * portrait, left/right side in landscape) and app system-gesture exclusion rects.
++     */
++    private boolean isWithinSidebarThreeButtonRegion(MotionEvent ev) {
++        final int x = (int) ev.getX();
++        final int y = (int) ev.getY();
++        final boolean isInsidePip = mIsInPip && mPipExcludedBounds.contains(x, y);
++        final boolean isInDesktopExcludeRegion = desktopExcludeRegionContains(x, y)
++                && isEdgeResizePermitted(ev);
++        if (isInsidePip || isInDesktopExcludeRegion || ev.getDisplayId() != mMainDisplayId) {
++            return false;
++        }
++        final Insets navInsets = mDefaultWindowManager.getCurrentWindowMetrics()
++                .getWindowInsets().getInsets(WindowInsets.Type.navigationBars());
++        if (navInsets.bottom > 0 && y >= mDisplaySize.y - navInsets.bottom) {
++            return false;
++        }
++        if (mIsOnLeftEdge) {
++            if (navInsets.left > 0) {
++                return false;
++            }
++            final int edgeWidth = Math.max(mEdgeWidthLeft, mSidebarMinEdgeWidthPx);
++            if (x >= edgeWidth + mLeftInset) {
++                return false;
++            }
++        } else {
++            if (navInsets.right > 0) {
++                return false;
++            }
++            final int edgeWidth = Math.max(mEdgeWidthRight, mSidebarMinEdgeWidthPx);
++            if (x < mDisplaySize.x - edgeWidth - mRightInset) {
++                return false;
++            }
++        }
++        if (!mIsNavBarShownTransiently && mExcludeRegion.contains(x, y)) {
++            return false;
++        }
++        return true;
++    }
++
+     private void cancelGesture(MotionEvent ev) {
+         // Send action cancel to reset all the touch events
+         mAllowGesture = false;
+@@ -1385,11 +1519,15 @@ public class EdgeBackGestureHandler {
+                 mDeferSetIsOnLeftEdge = true;
+                 mIsOnLeftEdge = false;
+             } else {
+-                mIsOnLeftEdge = ev.getX() <= mEdgeWidthLeft + mLeftInset;
++                final int leftEdge = mUsingThreeButtonNav
++                        ? Math.max(mEdgeWidthLeft, mSidebarMinEdgeWidthPx)
++                        : mEdgeWidthLeft;
++                mIsOnLeftEdge = ev.getX() <= leftEdge + mLeftInset;
+             }
+             mMLResults = 0;
+             mLogGesture = false;
+             mInRejectedExclusion = false;
++            mSidebarBlockedByLongSwipe = false;
+             cancelSidebarHold();
+             boolean isWithinInsets = isWithinInsets((int) ev.getX(), (int) ev.getY());
+             boolean isBackAllowedCommon = !mDisabledForQuickstep && mIsBackGestureAllowed
+@@ -1415,10 +1553,22 @@ public class EdgeBackGestureHandler {
+                     mAllowGesture = mAllowGesture && !isButtonPressFromMouse(ev);
+                 }
+             }
+-            if (mAllowGesture && mSmartSidebarManager != null
+-                    && mSmartSidebarManager.canStartGesture(mIsOnLeftEdge)) {
++            final boolean sidebarAllowedInThreeButton = !mAllowGesture
++                    && !mIsTrackpadThreeFingerSwipe && mUsingThreeButtonNav
++                    && !mDisabledForQuickstep && !mGestureBlockingActivityRunning.get()
++                    && !QuickStepContract.isBackGestureDisabled(mSysUiFlags, false)
++                    && !isButtonPressFromTrackpad(ev)
++                    && (!blockMouseEdgeBackGesture() || !isButtonPressFromMouse(ev))
++                    && mSmartSidebarManager != null
++                    && mSmartSidebarManager.canStartGesture(mIsOnLeftEdge)
++                    && isWithinSidebarThreeButtonRegion(ev);
++            if ((mAllowGesture && mSmartSidebarManager != null
++                    && mSmartSidebarManager.canStartGesture(mIsOnLeftEdge))
++                    || sidebarAllowedInThreeButton) {
+                 // Short swipe + pause: arm upfront only when the edge, orientation and keyguard
+                 // all allow the panel right now.
++                mSidebarOnlyGesture = sidebarAllowedInThreeButton;
++                mSidebarDownDisplayId = ev.getDisplayId();
+                 mSidebarHoldArmed = true;
+                 mSidebarHoldFired = false;
+                 mSidebarHoldDistanceReached = false;
+@@ -1427,7 +1577,20 @@ public class EdgeBackGestureHandler {
+                 mSidebarLastInwardDx = 0f;
+                 mSidebarHoldAnchorX = ev.getX();
+                 mSidebarHoldAnchorY = ev.getY();
++                if (mSidebarOnlyGesture) {
++                    mDownPoint.set(ev.getX(), ev.getY());
++                    mEndPoint.set(-1, -1);
++                    if (DesktopExperienceFlags.ENABLE_MULTIDISPLAY_TRACKPAD_BACK_GESTURE.isTrue()) {
++                        displayBackGestureHandler.setIsLeftPanel(mIsOnLeftEdge);
++                        displayBackGestureHandler.onMotionEvent(ev);
++                        mLastDownEventDisplayId = ev.getDisplayId();
++                    } else if (mEdgeBackPlugin != null) {
++                        mEdgeBackPlugin.setIsLeftPanel(mIsOnLeftEdge);
++                        mEdgeBackPlugin.onMotionEvent(ev);
++                    }
++                }
+                 if (DEBUG_SIDEBAR) Log.d(TAG, "sidebar: armed, left=" + mIsOnLeftEdge
++                        + " sidebarOnly=" + mSidebarOnlyGesture
+                         + " triggerPx=" + mSidebarTriggerDistancePx
+                         + " holdMs=" + mSmartSidebarHoldDelayMs);
+             }
+@@ -1464,7 +1627,8 @@ public class EdgeBackGestureHandler {
+                     mEdgeWidthLeft, mLeftInset, mEdgeWidthRight, mRightInset,
+                     DesktopExperienceFlags.ENABLE_MULTIDISPLAY_TRACKPAD_BACK_GESTURE.isTrue()
+                             ? displayBackGestureHandler.getExcludeRegion() : mExcludeRegion));
+-        } else if (mAllowGesture || mLogGesture) {
++        } else if (mAllowGesture || mLogGesture || mSidebarOnlyGesture) {
++            final boolean wasSidebarOnly = mSidebarOnlyGesture && !mAllowGesture;
+             boolean mLastFrameThresholdCrossed = mThresholdCrossed;
+             final float inwardDx = mIsOnLeftEdge
+                     ? (ev.getX() - mDownPoint.x)
+@@ -1535,6 +1699,37 @@ public class EdgeBackGestureHandler {
+                     cancelSidebarHold();
+                 }
+             }
++            if (wasSidebarOnly) {
++                if (action == MotionEvent.ACTION_MOVE) {
++                    if (!mSidebarOnlyGesture) {
++                        // Cancelled mid-move (e.g. vertical scroll): hide visual pill immediately.
++                        cancelSidebarOnlyVisual(ev);
++                    } else {
++                        dispatchToVisualPlugin(ev);
++                    }
++                } else if (action == MotionEvent.ACTION_POINTER_DOWN) {
++                    cancelSidebarHold();
++                    cancelSidebarOnlyVisual(ev);
++                } else if (action == MotionEvent.ACTION_UP) {
++                    if (mSidebarHoldFired) {
++                        final boolean left = mIsOnLeftEdge;
++                        final float y = ev.getY();
++                        cancelSidebarHold();
++                        cancelSidebarOnlyVisual(ev);
++                        if (mSmartSidebarManager != null) {
++                            mSmartSidebarManager.openFromGesture(left, y);
++                        }
++                    } else {
++                        // Let the back pill play its smooth release animation without firing Back.
++                        dispatchToVisualPlugin(ev);
++                        cancelSidebarHold();
++                    }
++                } else if (action == MotionEvent.ACTION_CANCEL) {
++                    cancelSidebarHold();
++                    cancelSidebarOnlyVisual(ev);
++                }
++                return;
++            }
+             if (!mThresholdCrossed) {
+                 mEndPoint.x = (int) ev.getX();
+                 mEndPoint.y = (int) ev.getY();
+-- 
+2.34.1
+
